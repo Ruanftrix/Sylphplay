@@ -136,24 +136,24 @@
       }
     }
     if (bridge.onLyricsSet) bridge.onLyricsSet(render)
-    // 桌面歌词逐字填充进度：歌词小窗自驱动。
-    // 主窗口仅推送「(p, now)」时钟锚点（最小化/隐藏后改由 setInterval 持续提供）；
-    // 本窗 rAF 在两个锚点之间用本地时钟线性外推，保证窗口任何时候都平滑、不”顿”。
+    // 桌面歌词逐字填充进度：歌词小窗自驱动，但**绝不引入本地时钟**——
+    // 主窗口每 100ms 推一个锚点 (p, now_audio_sec)；本窗在锚点间用「锚点自身音频秒」
+    // 做斜率插值，帧计数器只是平滑过渡的载体，**完全不参与时间推导**。
+    // 这样两端永远同频：同一条音频时钟 → 同一条填充曲线 → 无漂移、无不同步。
     let phPrev = null, phLast = null, phRAf = null
     let fillPts = null   // 本行分段折线模型 [[音频秒, 填充分数], ...]（由主窗口随行下发）
+    let tickFrames = 0   // 两个锚点间的 rAF 帧序号（0 = 刚收到 phPrev）
+    // 斜率：锚点间 (Δp / Δaudio_sec)，纯数值来自锚点本身，不依赖任何本地时钟
+    let anchorRate = 0
+    let anchorFrac = 0   // 0..1，锚点间音频秒进度（phPrev → phLast 的归一化）
     const clamp01 = (v) => Math.min(1, Math.max(0, v))
-    // 按折线模型求值：段内线性插值，超出末段用最后一段斜率外推——
-    // 与主窗口 lineFraction() 同源，因此「末字遇长间奏、斜率骤降」时不会过冲再回缩
+    // 按折线模型求值：段内线性插值；超出末段不硬外推，直接 clamp 到末段值
+    // 与主窗口 lineFraction() / lineBreakpoints() 同源同模型，确保两边曲线完全一致
     function evalPts(pts, time) {
       if (!pts || pts.length < 2) return null
       if (time <= pts[0][0]) return clamp01(pts[0][1])
       const last = pts[pts.length - 1]
-      if (time >= last[0]) {
-        const prev = pts[pts.length - 2]
-        const dt = last[0] - prev[0]
-        if (dt <= 0) return clamp01(last[1])
-        return clamp01(last[1] + (last[1] - prev[1]) / dt * (time - last[0]))
-      }
+      if (time >= last[0]) return clamp01(last[1])
       for (let i = 1; i < pts.length; i++) {
         const a = pts[i - 1], b = pts[i]
         if (time <= b[0]) {
@@ -164,33 +164,46 @@
       }
       return clamp01(last[1])
     }
-    function resetFill() { phPrev = null; phLast = null; if (phRAf) { cancelAnimationFrame(phRAf); phRAf = null } }
+    function resetFill() { phPrev = null; phLast = null; tickFrames = 0; anchorFrac = 0; if (phRAf) { cancelAnimationFrame(phRAf); phRAf = null } }
     function onFill(s) {
       if (!s || s.p == null) return
       phPrev = phLast
-      phLast = { p: s.p, now: s.now || 0, t: performance.now() }
+      phLast = { p: s.p, now: s.now || 0 }
+      tickFrames = 0
+      anchorFrac = 0
+      // 锚点间隔 > 0 时算斜率（纯数值，与本地时钟无关）
+      if (phPrev && phLast && phLast.now > phPrev.now) {
+        anchorRate = (phLast.p - phPrev.p) / (phLast.now - phPrev.now)
+      } else {
+        anchorRate = 0
+      }
       if (!phRAf) phRAf = requestAnimationFrame(tickFill)
     }
     function tickFill() {
       phRAf = null
       if (!phLast) return
-      // 主窗口校准停顿（暂停/切行间隙）超过 340ms：停止外推，停在最后一帧
-      if (performance.now() - phLast.t > 340) return
-      // 用本地时钟把最近锚点线性外推为当前音频秒，再据此求填充分数
-      const noref = phLast.now + (performance.now() - phLast.t) / 1000
       let p
-      const ep = evalPts(fillPts, noref)
-      if (ep != null) {
-        // 有本行折线模型：直接按模型求值（与主窗口同源，无外推过冲）
-        p = ep
+      if (phPrev && phLast && phLast.now > phPrev.now && fillPts) {
+        // 有折线模型 → 优先用模型求值（两端同源，100% 一致）
+        // 音频秒用 phPrev.now → phLast.now 按锚点帧数线性推进
+        const dtNow = phLast.now - phPrev.now
+        const spanFrames = Math.max(1, Math.round(dtNow * 60))  // 1fps 帧跨度估算
+        const frac = Math.min(1, tickFrames / spanFrames)
+        const audioSec = phPrev.now + dtNow * frac
+        p = evalPts(fillPts, audioSec) ?? phLast.p
+        anchorFrac = frac
+      } else if (phPrev && phLast && phLast.now > phPrev.now) {
+        // 无折线模型 → 用锚点斜率插值
+        const dtNow = phLast.now - phPrev.now
+        const spanFrames = Math.max(1, Math.round(dtNow * 60))
+        const frac = Math.min(1, tickFrames / spanFrames)
+        p = phPrev.p + (phLast.p - phPrev.p) * frac
+        anchorFrac = frac
       } else {
-        // 无模型（旧载荷）时回退到「(now,p) 斜率」线性外推
+        // 只有一个锚点（刚切行、暂停、或间隔过小）→ 直接停在该值
         p = phLast.p
-        if (phPrev && phLast.now > phPrev.now) {
-          const rate = (phLast.p - phPrev.p) / (phLast.now - phPrev.now)
-          p = phLast.p + rate * (noref - phLast.now)
-        }
       }
+      tickFrames++
       p = clamp01(p)
       const f = lyric.querySelector('.lf')
       if (f) f.style.clipPath = 'inset(0 ' + (100 - p * 100).toFixed(2) + '% 0 0)'
