@@ -172,6 +172,11 @@ async function doSave(mode) {
   setStatus(r.ok ? r.message : (r.message || '保存失败'))
 }
 
+// 一键打开"修复 LRC 空格"独立窗口
+document.getElementById('fixspace')?.addEventListener('click', () => {
+  window.sylph.fixspaceOpen()
+})
+
 // 恢复上次选择（引擎状态与主题由主进程推送）
 ;(async () => {
   try {

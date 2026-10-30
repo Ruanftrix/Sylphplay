@@ -1388,6 +1388,190 @@ function alignRestoreSpaces(parsedLines, srcLines) {
   }
 }
 
+/* ========================= 独立修复 LRC 空格 ========================= */
+
+// 从原 LRC 文本 → 结构化的行列表（每行含 tokens 含空格分布）
+function _parseLrcToLines(text) {
+  const lines = []   // [{ tokens: [ { ch: 'J', type:'c' }, { ch:' ', type:'s'}, ...], hasEnhanced: bool }]
+  for (const raw of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    let line = raw.replace(/\r$/, '')
+    // 先剥掉行首的基础时间标签（[mm:ss.xx] 开头的那些）
+    const leadingStamps = []
+    let beforeText = line
+    let m
+    ALIGN_TIME_TAG.lastIndex = 0
+    // 收集行首连续的时间标签
+    let headStripped = ''
+    let idx = 0
+    while ((m = ALIGN_TIME_TAG.exec(line)) && m.index === idx) {
+      leadingStamps.push(m[0])
+      idx += m[0].length
+      headStripped += m[0]
+    }
+    const body = line.slice(idx)
+    if (!body.trim() && leadingStamps.length === 0) continue   // 空行跳过 metadata 也忽略
+    // metadata 跳过
+    if (/^\[ti[:：]|\[ar[:：]|\[al[:：]|\[au[:：]|\[by[:：]|\[offset[:：]/.test(line)) {
+      lines.push({ metadata: line })
+      continue
+    }
+    // body 里可能也有内联时间戳（增强模式）
+    // 把 body 切分成 tokens：文字段 vs 时间戳段
+    const tokens = []   // { kind:'c'|'t', val:'J' or '[00:01.00]' }
+    ALIGN_TIME_TAG.lastIndex = 0
+    let last = 0
+    let hasEnhanced = false
+    while ((m = ALIGN_TIME_TAG.exec(body))) {
+      if (m.index > last) {
+        // 文字段（保留空格）
+        const seg = body.slice(last, m.index)
+        for (const c of seg) tokens.push({ kind: 'c', val: c })
+      }
+      tokens.push({ kind: 't', val: m[0] })
+      if (m.index > 0) hasEnhanced = true
+      last = m.index + m[0].length
+    }
+    if (last < body.length) {
+      for (const c of body.slice(last)) tokens.push({ kind: 'c', val: c })
+    }
+    // 纯空格/纯时间戳行 → 跳过
+    const onlyChars = tokens.filter(t => t.kind === 'c').map(t => t.val).join('')
+    if (!onlyChars.trim()) continue
+    lines.push({ head: leadingStamps.join(''), tokens, hasEnhanced, rawLine: line })
+  }
+  return lines
+}
+
+// 给一段字符串按空格切 token + 每个 token 前的空格数
+function _tokenizeWithSpaces(str) {
+  const out = []
+  let i = 0
+  while (i < str.length) {
+    let sp = 0
+    while (i < str.length && str[i] === ' ') { sp++; i++ }
+    let tk = ''
+    while (i < str.length && str[i] !== ' ') { tk += str[i]; i++ }
+    if (tk) out.push({ token: tk, leadingSpaces: sp })
+  }
+  return out
+}
+
+// 用字符去空格小写形式做两个 token 序列的匹配（允许 token 数量相同）
+function _norm(s) { return String(s || '').replace(/\s+/g, '').toLowerCase() }
+
+// 把对齐后 LRC（丢了空格）的每行，从原 LRC 里"借"空格塞回去。
+// 输入两个 LRC 文件的**内容文本**，输出修复后的 LRC 文本。
+// - 原 LRC 提供「每行的字符序列 + 空格分布」
+// - 对齐后 LRC 提供「每行的时间戳 + 丢空格后的字符」
+// - 逐行按 norm() 比对字符内容，一致则用原行的空格序列重建对齐行的 tokens
+// - 行数或内容不匹配时：保留对齐行原样，不乱改
+// 返回：{ ok: bool, out: 修复后 LRC 文本, fixed: number, total: number }
+function fixLrcSpaces(origText, alignedText) {
+  if (!origText || !alignedText) return { ok: false, out: '', fixed: 0, total: 0 }
+  const origLines = _parseLrcToLines(origText)
+  const alignedLines = _parseLrcToLines(alignedText)
+  let fixed = 0, total = 0
+
+  // 先取 header（metadata tag，两个文件都取，取原 LRC 的更完整）
+  const header = []
+  for (const l of origLines) if (l.metadata) header.push(l.metadata)
+  // 元数据行在修复后的输出里只保留一份
+  const seenMeta = new Set(header)
+
+  // 找两个文件里"有实际文本"的行（跳过 metadata），按 norm 后内容做映射
+  const origTextLines = origLines.filter(l => !l.metadata)
+  const alignedTextLines = alignedLines.filter(l => !l.metadata)
+
+  // 逐行扫描，按 norm 匹配。允许对齐行少 / 多 / 乱序（用相对顺序 + norm 匹配做 LCS 式贪心）
+  // 简化版：先按 norm 建 orig 索引 → 贪心顺序匹配
+  const origIdx = []   // [ { norm, line, index } ]
+  origTextLines.forEach((l, i) => {
+    const chars = l.tokens.filter(t => t.kind === 'c').map(t => t.val).join('')
+    origIdx.push({ n: _norm(chars), line: l, origI: i, used: false })
+  })
+
+  const outTextLines = []
+  for (const al of alignedTextLines) {
+    total++
+    const aChars = al.tokens.filter(t => t.kind === 'c').map(t => t.val).join('')
+    const aNorm = _norm(aChars)
+    // 找 orig 里第一个没被用过、norm 相同、且位置尽量靠前的
+    let match = null, matchIdx = -1
+    for (const o of origIdx) {
+      if (!o.used && o.n === aNorm) { match = o.line; matchIdx = o.origI; o.used = true; break }
+    }
+    if (!match) {
+      // 没匹配到 → 原样保留对齐行
+      outTextLines.push(al)
+      continue
+    }
+    // 有匹配：从 orig 行拿到正确的空格分布，重建对齐行 tokens
+    const origChars = match.tokens.filter(t => t.kind === 'c').map(t => t.val).join('')
+    const origTokensWithSp = _tokenizeWithSpaces(origChars)
+    // 把对齐行 tokens 里的 c token 按空格模式重新填：
+    // 策略：遍历 orig 的 token 序列（含 leadingSpaces），每个 token 对应一个对齐行的"连续非空格字符段"
+    //      把对齐行 tokens 先合并成 [ { run: [...], leadingSpaces: 从 orig 拿 } ]
+    const alignedRuns = []   // [{ runTokens: [...], startIdxInAligned: number }]
+    let curRun = null
+    for (let ti = 0; ti < al.tokens.length; ti++) {
+      const tk = al.tokens[ti]
+      if (tk.kind === 'c') {
+        if (!curRun) curRun = { runTokens: [], startIdxInAligned: ti }
+        curRun.runTokens.push(tk)
+      } else {
+        if (curRun) { alignedRuns.push(curRun); curRun = null }
+      }
+    }
+    if (curRun) alignedRuns.push(curRun)
+    // origTokensWithSp 数量 vs alignedRuns 数量 对不上 → 放弃恢复
+    if (origTokensWithSp.length !== alignedRuns.length) {
+      outTextLines.push(al)
+      continue
+    }
+    // 重建 tokens：在 run 开头插入 origTokensWithSp[i].leadingSpaces 个空格字符
+    const newTokens = []
+    let p = 0   // 指针在 al.tokens 里位置
+    for (let i = 0; i < origTokensWithSp.length; i++) {
+      const sk = origTokensWithSp[i]
+      const run = alignedRuns[i]
+      // 先跳过 align tokens 里 run 前的时间戳（比如开头 [00:01.00]）
+      while (p < al.tokens.length && p < run.startIdxInAligned) {
+        if (al.tokens[p].kind === 't') newTokens.push(al.tokens[p])
+        p++
+      }
+      // 插入 orig 里的前导空格（纯空格字符）
+      for (let s = 0; s < sk.leadingSpaces; s++) newTokens.push({ kind: 'c', val: ' ' })
+      // 插入 run 本身的 tokens（字符 + 时间戳都保留）
+      for (const rtk of run.runTokens) {
+        // 一个 run 可能中间夹了内联时间戳（增强模式），按位置取
+        if (p < al.tokens.length) {
+          while (p < al.tokens.length && al.tokens[p] !== rtk) {
+            if (al.tokens[p].kind === 't') newTokens.push(al.tokens[p])
+            p++
+          }
+        }
+        newTokens.push(rtk)
+        p++
+      }
+    }
+    // 尾部剩余的时间戳
+    while (p < al.tokens.length) { newTokens.push(al.tokens[p]); p++ }
+    fixed++
+    outTextLines.push({ head: al.head, tokens: newTokens, hasEnhanced: al.hasEnhanced, rawLine: al.rawLine })
+  }
+
+  // 输出：header + outTextLines 按时间戳首标签排序输出
+  const out = []
+  for (const tag of header) if (!seenMeta.has(tag)) out.push(tag)
+  for (const l of outTextLines) {
+    if (l.metadata) { out.push(l.metadata); continue }
+    let line = l.head || ''
+    for (const t of l.tokens) line += t.val
+    out.push(line)
+  }
+  return { ok: true, out: out.join('\n') + '\n', fixed, total }
+}
+
 // 解析引擎 JSON 的 lines（取行文本 + 逐字时间轴）
 function alignParseLines(json) {
   const list = []
@@ -1727,4 +1911,57 @@ ipcMain.handle('align:save', async (_e, mode) => {
     try { fs.writeFileSync(path.join(dir, name), it.outLrc, 'utf8'); n++ } catch (e) {}
   }
   return { ok: true, message: `已输出 ${n}/${done.length} 个歌词到 ${dir}` }
+})
+/* ========================= 修复 LRC 空格窗口 ========================= */
+
+let fixSpaceWin = null
+
+ipcMain.handle('fixspace:open', () => { openFixSpaceWin(); return { ok: true } })
+
+function openFixSpaceWin() {
+  if (fixSpaceWin && !fixSpaceWin.isDestroyed()) { fixSpaceWin.show(); fixSpaceWin.focus(); return fixSpaceWin }
+  fixSpaceWin = new BrowserWindow({
+    width: 720, height: 520, minWidth: 560, minHeight: 420,
+    frame: false, show: false, backgroundColor: '#17120c',
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), nodeIntegration: false, contextIsolation: true }
+  })
+  fixSpaceWin.loadFile(path.join(__dirname, 'app', 'fixspace.html'))
+  fixSpaceWin.once('ready-to-show', () => fixSpaceWin.show())
+  fixSpaceWin.on('closed', () => { fixSpaceWin = null })
+}
+
+ipcMain.handle('fixspace:pick', async (_e, kind) => {
+  const parent = (fixSpaceWin && !fixSpaceWin.isDestroyed()) ? fixSpaceWin : win
+  const title = kind === 'orig' ? '选择**原 LRC（空格完整）**' : '选择**对齐后 LRC（空格丢失）**'
+  const r = await dialog.showOpenDialog(parent, { title, properties: ['openFile'], filters: [{ name: 'LRC 歌词', extensions: ['lrc'] }] })
+  if (r.canceled || !r.filePaths.length) return { ok: false, canceled: true }
+  const p = r.filePaths[0]
+  let text = ''
+  try { text = fs.readFileSync(p, 'utf8') } catch (e) { return { ok: false, message: String(e.message || e) } }
+  return { ok: true, path: p, text }
+})
+
+ipcMain.handle('fixspace:run', async (_e, payload) => {
+  const { origPath, alignedPath, outPath } = payload || {}
+  if (!origPath || !alignedPath) return { ok: false, message: '两个 LRC 都需要选' }
+  let origText, alignedText
+  try { origText = fs.readFileSync(origPath, 'utf8') } catch (e) { return { ok: false, message: '原 LRC 读失败：' + e.message } }
+  try { alignedText = fs.readFileSync(alignedPath, 'utf8') } catch (e) { return { ok: false, message: '对齐后 LRC 读失败：' + e.message } }
+  const r = fixLrcSpaces(origText, alignedText)
+  if (!r.ok) return { ok: false, message: r.message || '修复算法失败' }
+  if (outPath) {
+    try { fs.writeFileSync(outPath, r.out, 'utf8') } catch (e) { return { ok: false, message: '保存失败：' + e.message, ...r } }
+  }
+  return { ...r, outPath: outPath || null }
+})
+
+ipcMain.handle('fixspace:save', async (_e, outText, defaultPath) => {
+  const r = await dialog.showSaveDialog({
+    title: '保存修复后的 LRC',
+    defaultPath: defaultPath || 'fixed.lrc',
+    filters: [{ name: 'LRC 歌词', extensions: ['lrc'] }]
+  })
+  if (r.canceled || !r.filePath) return { ok: false, canceled: true }
+  try { fs.writeFileSync(r.filePath, outText, 'utf8') } catch (e) { return { ok: false, message: String(e.message || e) } }
+  return { ok: true, path: r.filePath }
 })

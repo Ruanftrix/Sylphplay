@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>修复 LRC 空格</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #17120c; color: #f2ead9; font-family: "Microsoft YaHei", system-ui, sans-serif; overflow: hidden; -webkit-user-select: none; user-select: none; }
+  #app { height: 100%; display: flex; flex-direction: column; padding: 18px 20px 14px; }
+  .title { font-size: 15px; font-weight: 600; color: #ffb95a; margin-bottom: 2px; letter-spacing: 1px; }
+  .sub { font-size: 11.5px; color: #a89b84; margin-bottom: 14px; line-height: 1.5; }
+  .row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .row label { width: 120px; flex-shrink: 0; font-size: 12px; color: #d9c9a8; }
+  .row input[type=text] {
+    flex: 1; background: #231c13; border: 1px solid #3a2f20; border-radius: 6px;
+    color: #f2ead9; padding: 7px 10px; font-size: 12px; -webkit-user-select: text; user-select: text; cursor: text;
+  }
+  .row button {
+    background: #2a2318; border: 1px solid #4a3d29; color: #f2ead9; padding: 7px 14px;
+    border-radius: 6px; cursor: pointer; font-size: 12px; transition: background .12s;
+  }
+  .row button:hover { background: #3a2f20; }
+  .main-actions { display: flex; gap: 12px; margin: 16px 0 10px; }
+  .btn {
+    flex: 1; padding: 10px 16px; border-radius: 7px; border: none; cursor: pointer;
+    font-size: 13px; font-weight: 500; transition: all .12s;
+  }
+  .btn-run { background: #ff8c3a; color: #17120c; }
+  .btn-run:hover { background: #ff9f5a; }
+  .btn-save { background: #3a2f20; color: #f2ead9; border: 1px solid #4a3d29; }
+  .btn-save:hover { background: #4a3d29; }
+  .btn-close { position: absolute; top: 10px; right: 12px; width: 26px; height: 26px; background: transparent; border: none; color: #8a7e6a; font-size: 18px; cursor: pointer; border-radius: 4px; }
+  .btn-close:hover { background: #3a2f20; color: #ffb95a; }
+  #status { font-size: 12px; color: #a89b84; min-height: 18px; margin: 4px 0 8px; line-height: 1.6; }
+  #status.error { color: #ff6a4a; }
+  #status.ok { color: #5ab874; }
+  .preview { flex: 1; background: #120e09; border: 1px solid #2a2015; border-radius: 7px; padding: 10px 12px; overflow: auto; font-family: Consolas, monospace; font-size: 11.5px; line-height: 1.55; -webkit-user-select: text; user-select: text; white-space: pre; }
+  .hint { font-size: 11px; color: #7a6f5c; margin-top: 6px; }
+  .tag { display: inline-block; background: #3a2f20; color: #ffb95a; border-radius: 4px; padding: 1px 7px; font-size: 10.5px; margin-left: 8px; }
+</style>
+</head>
+<body>
+<button class="btn-close" onclick="window.close()">✕</button>
+<div id="app">
+  <div class="title">修复 LRC 丢失的空格</div>
+  <div class="sub">
+    强制对齐后的 LRC 会把空格吞掉（比如 Jay Chou → JayChou）。<br>
+    选**原 LRC（带完整空格）** + **对齐后 LRC（丢了空格）**，一键自动补齐，
+    不需要再跑一遍强制对齐。
+  </div>
+
+  <div class="row">
+    <label>① 原 LRC</label>
+    <input type="text" id="origPath" placeholder="空格完整的原始 LRC 文件路径" readonly>
+    <button onclick="pick('orig')">选文件…</button>
+  </div>
+
+  <div class="row">
+    <label>② 对齐后 LRC</label>
+    <input type="text" id="alignedPath" placeholder="空格丢失的对齐后 LRC 文件路径" readonly>
+    <button onclick="pick('aligned')">选文件…</button>
+  </div>
+
+  <div class="main-actions">
+    <button class="btn btn-run" onclick="run()">一键修复</button>
+    <button class="btn btn-save" onclick="save()">另存修复结果</button>
+  </div>
+
+  <div id="status">等你选好两个 LRC</div>
+  <div class="preview" id="preview">预览区 · 选好文件 → 点修复 → 这里会显示前 30 行对比预览</div>
+  <div class="hint">提示：修复完另存为新 .lrc，确认效果后再覆盖原对齐文件。</div>
+</div>
+
+<script>
+  const bridge = window.sylph || {}
+  let previewText = null
+
+  async function pick(kind) {
+    const r = await bridge.fixspacePick(kind)
+    if (!r || !r.ok) return
+    const el = document.getElementById(kind === 'orig' ? 'origPath' : 'alignedPath')
+    el.value = r.path
+    if (kind === 'orig') origText = r.text
+    else alignedText = r.text
+    document.getElementById('status').className = ''
+    document.getElementById('status').textContent = kind === 'orig' ? '✓ 原 LRC 已载入' : '✓ 对齐后 LRC 已载入'
+  }
+
+  async function run() {
+    if (!document.getElementById('origPath').value || !document.getElementById('alignedPath').value) {
+      document.getElementById('status').className = 'error'
+      document.getElementById('status').textContent = '两个 LRC 都要选'
+      return
+    }
+    const r = await bridge.fixspaceRun({
+      origPath: document.getElementById('origPath').value,
+      alignedPath: document.getElementById('alignedPath').value
+    })
+    if (!r || !r.ok) {
+      document.getElementById('status').className = 'error'
+      document.getElementById('status').textContent = '修复失败：' + (r && r.message || '未知错误')
+      return
+    }
+    previewText = r.out
+    const lines = r.out.split('\n').slice(0, 40).join('\n')
+    document.getElementById('preview').textContent = lines
+    document.getElementById('status').className = 'ok'
+    document.getElementById('status').textContent = `✓ 修复完成：${r.fixed}/${r.total} 行的空格被补齐（其余 ${r.total - r.fixed} 行没匹配到原 LRC 原样保留）`
+  }
+
+  async function save() {
+    if (!previewText) { document.getElementById('status').className = ''; document.getElementById('status').textContent = '先点「一键修复」'; return }
+    const r = await bridge.fixspaceSave(previewText, 'fixed.lrc')
+    if (!r.ok) return
+    document.getElementById('status').className = 'ok'
+    document.getElementById('status').textContent = '✓ 已保存：' + r.path
+  }
+</script>
+</body>
+</html>
