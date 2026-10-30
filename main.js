@@ -1293,6 +1293,101 @@ function alignFormatTime(sec) {
   return `${p2(mm)}:${p2(ss)}.${p2(cs)}`
 }
 
+// 解析原 LRC 文件的**纯文本行**（保留空格/标点/大小写，只去时间标签）
+// 返回数组：[ "Jay Chou", "夜的第七章", "" （空行跳过） ]
+function alignReadSourceLines(p) {
+  const raw = alignReadText(p)
+  if (!raw) return []
+  const out = []
+  for (const l of raw.split(/\r?\n/)) {
+    const line = l.replace(/^\uFEFF/, '').replace(/\r$/, '')
+    if (alignIsMetadataTag(line)) continue
+    // 剥离所有 [mm:ss.xx] 时间标签，保留中间的原始文本（含空格）
+    const text = line.replace(ALIGN_TIME_TAG, '')
+    if (text && text.trim()) out.push(text)   // 空文本行跳过
+  }
+  return out
+}
+
+// 空格恢复：引擎 JSON 里的 words（逐字时间戳）把空格吞了，从原 LRC 文本里补回去。
+// 规则：原文本按"非空格字符序列 + 空格序列"切分 → 跟 units 按字符内容逐段匹配
+//       ，把原有的空格插入正确位置。
+// 示例：原 "Jay Chou" + units=[J,a,y,C,h,o,u] → 恢复 [J,a,y,' ',C,h,o,u]
+function alignRestoreSpaces(parsedLines, srcLines) {
+  // 行数先对齐：引擎输出的行数应该 == 原 LRC 的有效行（跳过 metadata 后的）
+  for (let i = 0; i < parsedLines.length && i < srcLines.length; i++) {
+    const pl = parsedLines[i]
+    const src = srcLines[i] || ''
+    if (!pl.units || !pl.units.length) {
+      pl.text = src.trim() || pl.text   // 无逐字数据：直接用原文本（带空格）
+      continue
+    }
+    // 引擎 text 可能 trim 过，也用原 src 作为最终 text 来源（但保留 trim 后的时间定位）
+    // 先构建原文本的"非空格片段边界"：记录每个非空格字符之前有多少连续空格
+    // 策略：把原文本按空格 split，得到 token 列表和每个 token 前面的空格数
+    // 再把引擎 units 按连续非空格字符合并成 token，跟原 token 内容比对
+    // —— 引擎的 token 边界基本和原文本一致（whisperX 会尊重输入的空格）
+    const srcTokens = []   // [{ token: 'Jay', leadingSpaces: 0 }, ...]
+    let j = 0
+    while (j < src.length) {
+      let sp = 0
+      while (j < src.length && src[j] === ' ') { sp++; j++ }
+      let tk = ''
+      while (j < src.length && src[j] !== ' ') { tk += src[j]; j++ }
+      if (tk) srcTokens.push({ token: tk, leadingSpaces: sp })
+    }
+    // 引擎 units 合并成 token
+    const engTokens = []   // [{ chars: [...], start: 起始时间 }]
+    let cur = null
+    for (const u of pl.units) {
+      const ch = u.char || ''
+      // 引擎可能在连续空格处插入 boundary 事件，直接跳过空格字符
+      if (!ch || ch === ' ') continue
+      if (!cur) cur = { chars: [ch], start: u.start }
+      else cur.chars.push(ch)
+    }
+    if (cur) engTokens.push(cur)
+
+    // 引擎 token 内容 vs 原 token 内容：按"去空格、转小写"比对
+    const norm = (s) => String(s).replace(/\s+/g, '').toLowerCase()
+    // 如果 token 数量或内容对不上 → 放弃自动恢复（保留引擎原样，不瞎补）
+    if (srcTokens.length !== engTokens.length) {
+      // 降级：直接用原 src 的 text（trim 首尾），units 保持原样（增强模式还是没空格，但 text 恢复了）
+      // —— 增强模式逐字填充丢空格是已知问题，至少整行展示不空
+      pl.text = src.trim() || pl.text
+      continue
+    }
+    // 逐 token 对齐：校验内容匹配，然后按原 leadingSpaces 构建新 units
+    const newUnits = []
+    for (let k = 0; k < srcTokens.length; k++) {
+      const sk = srcTokens[k]
+      const ek = engTokens[k]
+      if (norm(sk.token) !== norm(ek.chars.join(''))) {
+        // 内容不匹配：放弃本行恢复
+        newUnits = null
+        break
+      }
+      // 先插原 token 前面的空格（空格时间戳用该 token 首字时间向前退 50ms，保证"落在上一个字结束之后"）
+      if (sk.leadingSpaces > 0) {
+        const spaceStart = ek.start > 0 ? Math.max(0, ek.start - 0.05) : 0
+        for (let s = 0; s < sk.leadingSpaces; s++) {
+          newUnits.push({ char: ' ', start: spaceStart })
+        }
+      }
+      // 插入引擎给的逐字（时间戳完全保留引擎的）
+      for (let m = 0; m < ek.chars.length; m++) {
+        newUnits.push({ char: ek.chars[m], start: ek.start + (m / Math.max(1, ek.chars.length)) * 0.001 })
+      }
+    }
+    if (newUnits) {
+      pl.units = newUnits
+      pl.text = src.trim()   // 最终整行 text 也用原文本（带空格）
+    } else {
+      pl.text = src.trim() || pl.text
+    }
+  }
+}
+
 // 解析引擎 JSON 的 lines（取行文本 + 逐字时间轴）
 function alignParseLines(json) {
   const list = []
@@ -1396,6 +1491,7 @@ async function alignRunOne(it, engine, opts) {
   if (!fs.existsSync(it.lrc)) { it.note = '歌词文件不存在'; return }
   if (alignIsAlreadyAligned(it.lrc)) { it.skipped = true; it.note = '已是导出后的逐字格式，跳过'; return }
   const header = alignReadHeader(it.lrc)
+  const srcLines = alignReadSourceLines(it.lrc)   // 原 LRC 纯文本行（带空格，用于恢复引擎丢的空格）
   const outJson = path.join(os.tmpdir(), 'sylph_align_' + crypto.randomUUID().replace(/-/g, '') + '.json')
   // 模型缓存目录显式指定到可写的 userData，避免继承 Sylphplay 的工作目录（打包后可能不可写）
   const workDir = path.join(dlcRootDir(), '.dlc_work')
@@ -1451,6 +1547,7 @@ async function alignRunOne(it, engine, opts) {
       const json = fs.readFileSync(outJson, 'utf8')
       const lines = alignParseLines(json)
       if (!lines.length) { it.note = '引擎未返回可用的歌词行'; return }
+      alignRestoreSpaces(lines, srcLines)   // 从原 LRC 恢复空格（引擎 words 丢了空格）
       it.json = json
       it.outLrc = header + alignBuildLrc(lines, opts.enhanced)
       it.ok = true
