@@ -81,10 +81,5 @@ contextBridge.exposeInMainWorld('sylph', {
   onAlignProgress: (cb) => ipcRenderer.on('align:progress', (_e, s) => cb(s)),
   onAlignTick: (cb) => ipcRenderer.on('align:tick', (_e, s) => cb(s)),
   onAlignLog: (cb) => ipcRenderer.on('align:log', (_e, s) => cb(s)),
-  onAlignFinish: (cb) => ipcRenderer.on('align:finish', (_e, s) => cb(s)),
-  // —— 修复 LRC 丢空格工具 ——
-  fixspaceOpen: () => ipcRenderer.invoke('fixspace:open'),
-  fixspacePick: (kind) => ipcRenderer.invoke('fixspace:pick', kind),
-  fixspaceRun: (payload) => ipcRenderer.invoke('fixspace:run', payload),
-  fixspaceSave: (out, defaultPath) => ipcRenderer.invoke('fixspace:save', out, defaultPath)
+  onAlignFinish: (cb) => ipcRenderer.on('align:finish', (_e, s) => cb(s))
 })
