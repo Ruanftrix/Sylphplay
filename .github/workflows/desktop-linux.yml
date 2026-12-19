@@ -40,6 +40,11 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build
+        env:
+          # rpmbuild 处理含中文的 spec 字段（Description 等）时依赖 UTF-8 locale；
+          # runner 默认 locale 可能是 C，导致 fpm 生成 rpm 阶段直接失败
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
         run: pnpm dist:linux
 
       - name: List dist
