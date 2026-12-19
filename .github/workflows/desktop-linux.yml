@@ -47,6 +47,26 @@ jobs:
           LC_ALL: C.UTF-8
         run: pnpm dist:linux
 
+      # electron-builder 会吞掉 fpm/rpmbuild 的真实报错，只留下 "exit status 1"。
+      # 失败时用简化参数重跑一次 fpm，把 rpmbuild 的原始输出打到日志里。
+      - name: Diagnose rpm failure
+        if: failure()
+        run: |
+          set +e
+          echo "=== rpm / rpmbuild ==="
+          rpm --version; rpmbuild --version
+          echo "=== locale ==="
+          locale
+          echo "=== fpm ==="
+          ls -la "$HOME/.cache/electron-builder/fpm/" || true
+          FPM="$HOME/.cache/electron-builder/fpm/fpm-1.9.3-2.3.1-linux-x86_64/fpm"
+          echo "=== retry fpm rpm with xz ==="
+          "$FPM" -s dir --force -t rpm --rpm-os linux --rpm-compression xz \
+            --architecture amd64 --version 1.2.0 --name sylphplay \
+            --rpm-summary "Sylphplay multimedia player" \
+            --description "Sylphplay multimedia player" --license MIT \
+            --package /tmp/diag.rpm dist/linux-unpacked=/opt/Sylphplay 2>&1 | tail -30
+
       - name: List dist
         run: ls -la dist/
 

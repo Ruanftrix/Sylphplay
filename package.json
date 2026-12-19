@@ -64,7 +64,8 @@
       "icon": "assets/icon.png",
       "category": "AudioVideo",
       "maintainer": "Ruanftrix <support@ruanftrix.cn>",
-      "synopsis": "Sylphplay 多媒体播放器",
+      "synopsis": "Sylphplay multimedia player",
+      "description": "Local-first multimedia player for Windows, macOS and Linux.",
       "artifactName": "${productName}-${version}-Linux-${arch}-${os}.${ext}",
       "target": [
         {
