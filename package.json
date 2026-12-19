@@ -1,7 +1,7 @@
 {
   "name": "sylphplay",
   "productName": "Sylphplay",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Sylphplay — 多媒体播放器",
   "main": "main.js",
   "author": {

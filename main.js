@@ -1,9 +1,9 @@
 // Sylphplay 主进程 — Ruanftrix
 // 负责创建窗口、文件/文件夹对话框、媒体目录扫描、自定义标题栏窗口控制
-const { app, BrowserWindow, Menu, dialog, ipcMain, nativeImage, screen, powerSaveBlocker, Tray, shell } = require('electron')
+const { app, BrowserWindow, Menu, dialog, ipcMain, nativeImage, screen, powerSaveBlocker, Tray, shell, globalShortcut } = require('electron')
 const path = require('path')
 const fs = require('fs')
-const { spawn } = require('child_process')
+const { spawn, execFile } = require('child_process')
 
 // GitHub / CDN 这类外部 HTTPS 站点在部分机器上会走系统根证书；
 // Electron 默认可能优先使用内置 CA bundle，导致校验失败。强制启用系统证书库后，
@@ -133,12 +133,16 @@ function ensureLyricsWin() {
   if (lyricsWin && !lyricsWin.isDestroyed()) return lyricsWin
   const cw = (loadLyricsStyle().width) || 920
   lyricsWin = new BrowserWindow({
-    width: cw, height: 92,
+    width: cw, height: LYRICS_BASE_HEIGHT,
     frame: false, transparent: true, resizable: false,
     alwaysOnTop: true, skipTaskbar: true, hasShadow: false,
     fullscreenable: false,
-    // 需可聚焦，否则透明无焦点窗口在部分 Chromium 下点击/悬停会被吞掉
-    focusable: true,
+    // 不可聚焦：这是「不打断 QEMU / 虚拟机 / 远程桌面鼠标捕获」的关键。
+    // 前台程序只在「前台窗口失焦」时才释放 SetCapture 与相对鼠标 grab，
+    // 而不可聚焦窗口永远不会成为前台窗口 —— 鼠标扫过歌词栏也不会抢走焦点，
+    // 因此系统指针不会被“放出来”。按钮点击同样有效：鼠标事件照常派发，
+    // 只是窗口不接收键盘焦点（键盘热键因此改由主进程 globalShortcut 承担）。
+    focusable: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
@@ -146,34 +150,56 @@ function ensureLyricsWin() {
       backgroundThrottling: false
     }
   })
+  lyricsWin.setFocusable(false)
   lyricsWin.setAlwaysOnTop(true, 'screen-saver')
+  // 默认就是普通可交互窗口：hover、光标形状、拖拽全部由 Chromium 原生处理，
+  // 没有任何坐标轮询参与判定，因此不会出现“悬停一闪就消失”这类抖动。
+  // 只有前台命中独占输入程序（QEMU / 虚拟机 / 远程桌面）时才整窗穿透。
+  lyricsWin.setIgnoreMouseEvents(false)
   lyricsWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
   // 默认停靠在主屏工作区底部中央
   const wa = screen.getPrimaryDisplay().workArea
   lyricsWin.setPosition(wa.x + Math.round((wa.width - cw) / 2), wa.y + wa.height - 170)
   lyricsWin.loadFile(path.join(__dirname, 'app', 'lyrics.html'))
-  lyricsWin.on('closed', () => { lyricsWin = null })
+  // 调试开关：`electron . --lyrics-debug` 启动时自动为歌词窗口打开独立 DevTools。
+  // 输入护栏的所有状态日志都带 [lyrics-guard] 前缀，可直接在控制台里过滤。
+  if (process.argv.includes('--lyrics-debug')) {
+    lyricsWin.webContents.openDevTools({ mode: 'detach' })
+  }
+  lyricsWin.on('closed', () => {
+    lyricsWin = null
+    stopLyricsInputGuards()
+  })
+  // 窗口显隐驱动「输入护栏」的启停：隐藏时不必每 100ms 采样光标，也无需占用热键
+  lyricsWin.on('show', () => { startLyricsInputGuards() })
+  lyricsWin.on('hide', () => { stopLyricsInputGuards() })
+  // 置顶保持：部分程序（安装器、录屏工具、游戏启动器）会把自己置顶到我们之上，
+  // 低频重设可把歌词栏抢回最高层级（screen-saver 是 Electron 内置最高层）
+  startLyricsTopmostKeeper()
   // 捕获歌词窗口的脚本报错/控制台消息，转发到主进程终端与主窗口 DevTools，便于在歌词栏内排查
   lyricsWin.webContents.on('console-message', (evt, levelOrDetails, maybeMsg, line, source) => {
     let level = typeof levelOrDetails === 'number' ? levelOrDetails : (levelOrDetails && levelOrDetails.level)
     let msg = typeof maybeMsg === 'string' ? maybeMsg : (levelOrDetails && levelOrDetails.message)
-    console.log(`[歌词窗口 console] ${msg}`)
+    console.log(`[lyrics-window] ${msg}`)
     if (win && !win.isDestroyed()) {
       const sev = (level === 2 || level === 'warning') ? 'warn' : (level >= 3 ? 'error' : 'log')
       try {
         win.webContents.executeJavaScript(
-          `console.${sev}('[歌词窗口] ' + ${JSON.stringify(String(msg))})`).catch(() => {})
+          `console.${sev}('[lyrics-window] ' + ${JSON.stringify(String(msg))})`).catch(() => {})
       } catch (e) {}
     }
   })
   lyricsWin.webContents.on('render-process-gone', (_e, details) => {
-    console.log(`[歌词窗口] 页面进程崩溃: ${details && details.reason}`)
+    console.log(`[lyrics-window] render process gone: ${details && details.reason}`)
   })
   // 页面就绪后再补发样式与当前歌词（此前发送会因 webContents 未就绪而丢失）
   lyricsWin.webContents.on('did-finish-load', () => {
     lyricsWin.webContents.send('lyrics:style', loadLyricsStyle())
     lyricsWin.webContents.send('lyrics:playstate', lastPlayingState)
     if (lastLyricsText) lyricsWin.webContents.send('lyrics:set', lastLyricsText)
+    // 输入状态：当前前台是否是需要独占鼠标的软件、救命热键是否注册成功
+    lyricsWin.webContents.send('lyrics:capture', { app: lyricsCaptureApp, hotkeyOk: lyricsHotkeyOk })
+    lyricsWin.webContents.send('lyrics:rescue-result', { type: 'hotkey', ok: lyricsHotkeyOk, accel: lyricsHotkeyActive })
   })
   return lyricsWin
 }
@@ -238,6 +264,561 @@ ipcMain.on('lyrics-center', () => {
   const b = lyricsWin.getBounds()
   const wa = screen.getPrimaryDisplay().workArea
   lyricsWin.setPosition(wa.x + Math.round((wa.width - b.width) / 2), b.y)
+})
+
+/* ============================================================
+   歌词窗口「输入护栏」
+   ------------------------------------------------------------
+   目标：歌词栏常驻最高层，但绝不打断需要独占鼠标的程序（QEMU / VMware /
+   VirtualBox / 远程桌面 / 串流工具），同时随时能用热键唤出两个救命按钮。
+
+   两层保障：
+   1) 窗口不可聚焦（focusable:false）：前台程序只在「前台窗口失焦」时才释放
+      鼠标 grab / SetCapture，而不可聚焦窗口永远不会成为前台窗口，
+      所以鼠标扫过歌词栏不会把系统指针“放出来”。
+   2) 前台进程探测：命中「独占输入」名单时整窗穿透（setIgnoreMouseEvents），
+      歌词栏退化为纯展示层；没命中时窗口就是普通可交互窗口，
+      hover / 光标 / 拖拽全部交给 Chromium 原生处理。
+
+   为什么不做「光标坐标轮询」：getCursorScreenPoint() 与 getBounds() 之间
+   只要有几像素偏差（不可见边框、DPI 换算），判定就会在 100ms 内反复翻转，
+   表现为控制条一闪就没、悬停区域错位、拖拽中断。没有这套坐标判定，
+   就不会有这类抖动。
+   ============================================================ */
+// 救命热键：刻意选四键组合，避开截图（Win+Shift+S）、另存为（Ctrl+Shift+S）、
+// 显卡录屏（Alt+F 系列）等高频占用。按顺序尝试，前一个被占用就自动降级到下一个。
+const LYRICS_HOTKEY_CANDIDATES = [
+  'CommandOrControl+Alt+Shift+L',
+  'CommandOrControl+Alt+Shift+F10',
+  'CommandOrControl+Alt+Shift+F9'
+]
+// 需要独占鼠标/键盘输入的进程名（小写）
+const CAPTURE_APP_EXACT = new Set([
+  'vmware-vmx', 'vmware', 'virtualbox', 'virtualboxvm', 'vboxheadless', 'vboxsvc',
+  'mstsc', 'parsec', 'parsecd', 'anydesk', 'teamviewer', 'teamviewer_service',
+  'sunshine', 'rustdesk', 'wfreerdp', 'xfreerdp', 'remmina',
+  'dosbox', 'dosbox-x', 'bochs', 'pcem', '86box', 'wine', 'wine64', 'proton'
+])
+// QEMU 各架构的可执行名统一以 qemu-system- 开头，用前缀匹配覆盖
+const CAPTURE_APP_PREFIX = ['qemu-system-', 'qemu-kvm', 'qemu-']
+// 救命面板展开后的窗口高度（两个按钮横排 + 提示行）
+const RESCUE_PANEL_HEIGHT = 132
+// 窗口宽度不足 430px 时按钮改竖排，面板需要更高
+const RESCUE_PANEL_HEIGHT_NARROW = 212
+
+let lyricsTopmostTimer = null
+let lyricsForegroundProbe = null
+let lyricsProbeBuf = ''
+let lyricsCaptureApp = ''         // 当前前台命中「独占输入」名单的进程名，空 = 无
+let lyricsRescueOpen = false      // 救命面板是否展开
+let lyricsHotkeyOk = false        // 热键是否注册成功
+let lyricsHotkeyActive = ''       // 实际生效的快捷键（候选列表里第一个注册成功的）
+let lyricsBoundsBeforeRescue = null
+// 打开救命面板「之前」的前台进程快照。
+// 面板为了把 QEMU 的鼠标 grab 抢回来会主动夺取焦点，一旦拿了焦点，
+// 再查 GetForegroundWindow() 就只会查到歌词窗口自己 —— 所以必须先记录再抢。
+let lyricsRescueForeground = null
+// 常驻探针维护的最新前台窗口快照：{ name, pid, path, title }
+let lyricsForegroundSnapshot = null
+// 探针是否已经产出过有效数据（用于日志与 UI 提示，避免把“还在编译”当成“没有目标”）
+let lyricsProbeReady = false
+let lyricsIgnoreMouse = null      // 上次设置的穿透状态（null = 尚未设置过）
+
+function lyricsLog(...args) {
+  // 统一前缀，便于在 DevTools / 终端里过滤：搜索 [lyrics-guard]
+  // 文案一律用英文：Windows 终端默认 GBK 代码页，Node 输出 UTF-8 中文会变乱码，
+  // 排查时反而看不清是哪一条状态。
+  console.log('[lyrics-guard]', ...args)
+}
+function isCaptureProcess(name) {
+  const n = String(name || '').trim().toLowerCase()
+  if (!n) return false
+  if (CAPTURE_APP_EXACT.has(n)) return true
+  return CAPTURE_APP_PREFIX.some(pfx => n.startsWith(pfx))
+}
+function sendToLyrics(channel, payload) {
+  if (lyricsWin && !lyricsWin.isDestroyed() && lyricsWin.webContents) {
+    lyricsWin.webContents.send(channel, payload)
+  }
+}
+// 穿透开关的唯一入口：带缓存，避免重复调用系统 API
+function applyLyricsIgnoreMouse(ignore) {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return
+  const want = !!ignore
+  if (want === lyricsIgnoreMouse) return
+  lyricsIgnoreMouse = want
+  if (want) lyricsWin.setIgnoreMouseEvents(true, { forward: true })
+  else lyricsWin.setIgnoreMouseEvents(false)
+  lyricsLog('ignore-mouse =>', want)
+}
+// 何时穿透：救命面板展开时绝不穿透（要能点按钮）；命中独占输入程序时整窗穿透。
+// 其余情况一律保持普通窗口 —— hover / 光标 / 拖拽由 Chromium 原生负责，无需主进程介入。
+function syncLyricsMouseMode() {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return
+  const ignore = lyricsRescueOpen ? false : !!lyricsCaptureApp
+  applyLyricsIgnoreMouse(ignore)
+}
+// 悬停态兜底清除：窗口不可聚焦时，Chromium 偶尔收不到 pointerleave，
+// 控制条与边框会卡在「悬停中」不消失。这里每 400ms 只做一件事 ——
+// 光标明确离开窗口（外扩 24px 容差）时通知渲染层清一次状态。
+// 刻意不做「在内才开启」的判定：那正是坐标偏差导致闪烁的老路，
+// 而「明确在外才清除」最坏情况只是没清掉，绝不会误灭。
+let lyricsHoverGuardTimer = null
+let lyricsHoverGuardInside = true
+function startLyricsHoverGuard() {
+  if (lyricsHoverGuardTimer) return
+  lyricsHoverGuardInside = true
+  lyricsHoverGuardTimer = setInterval(() => {
+    if (!lyricsWin || lyricsWin.isDestroyed() || !lyricsWin.isVisible()) return
+    if (lyricsRescueOpen) return
+    const b = lyricsWin.getBounds()
+    const p = screen.getCursorScreenPoint()
+    const pad = 24
+    const outside = p.x < b.x - pad || p.x > b.x + b.width + pad ||
+                    p.y < b.y - pad || p.y > b.y + b.height + pad
+    if (outside && lyricsHoverGuardInside) {
+      lyricsHoverGuardInside = false
+      sendToLyrics('lyrics:pointer-out')
+    } else if (!outside && !lyricsHoverGuardInside) {
+      lyricsHoverGuardInside = true
+    }
+  }, 400)
+}
+function stopLyricsHoverGuard() {
+  if (lyricsHoverGuardTimer) { clearInterval(lyricsHoverGuardTimer); lyricsHoverGuardTimer = null }
+  lyricsHoverGuardInside = true
+}
+// 置顶保持：安装器 / 录屏 / 游戏启动器会把自己置顶到我们之上，低频重设把歌词栏抢回最高层。
+// 频率刻意放到 10s：Windows 上每次 setAlwaysOnTop 都会重排 z-order，
+// 高频调用会让悬停态与点击手感发飘；救命面板打开期间更要跳过（面板需要稳定焦点）。
+function startLyricsTopmostKeeper() {
+  if (lyricsTopmostTimer) return
+  lyricsTopmostTimer = setInterval(() => {
+    if (!lyricsWin || lyricsWin.isDestroyed() || !lyricsWin.isVisible()) return
+    if (lyricsRescueOpen) return
+    lyricsWin.setAlwaysOnTop(true, 'screen-saver')
+  }, 10000)
+}
+function stopLyricsTopmostKeeper() {
+  if (lyricsTopmostTimer) { clearInterval(lyricsTopmostTimer); lyricsTopmostTimer = null }
+}
+// 常驻 PowerShell 探测前台窗口：Node 侧无法直接读 Win32 的前台窗口，
+// 用一条常驻脚本按 900ms 输出一行业务 JSON（进程名 / PID / 路径 / 标题）。
+// 之所以做成常驻而不是按需查询：按需查询要启动一次 PowerShell（200~500ms），
+// 那段空窗期会让「按热键打开救命面板」感觉没反应，用户于是再按一次 —— 反而把面板关掉。
+const FOREGROUND_PROBE_PS = `
+$ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -Namespace SylphFg -Name Win -MemberDefinition @'
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+'@
+while ($true) {
+  $h = [SylphFg.Win]::GetForegroundWindow()
+  [uint32]$procId = 0
+  if ($h -ne [IntPtr]::Zero) { [void][SylphFg.Win]::GetWindowThreadProcessId($h, [ref]$procId) }
+  if ($procId -eq 0) {
+    [Console]::Out.WriteLine('{}')
+  } else {
+    $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    if (-not $p) {
+      [Console]::Out.WriteLine('{}')
+    } else {
+      $path = ''
+      try { $path = $p.Path } catch { $path = '' }
+      $obj = @{ name = $p.ProcessName; pid = $p.Id; path = $path; title = $p.MainWindowTitle }
+      [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress))
+    }
+  }
+  [Console]::Out.Flush()
+  Start-Sleep -Milliseconds 600
+}
+`
+// 处理一行探针输出：解析 JSON（兼容旧格式的纯进程名）并更新快照与穿透态
+function applyForegroundLine(line) {
+  const text = String(line || '').trim()
+  let obj = null
+  if (text && text !== '{}') {
+    try { obj = JSON.parse(text) } catch (e) { obj = null }
+  }
+  if (obj && obj.name) {
+    lyricsForegroundSnapshot = {
+      name: String(obj.name),
+      pid: Number(obj.pid) || 0,
+      path: String(obj.path || ''),
+      title: String(obj.title || '')
+    }
+    if (!lyricsProbeReady) {
+      lyricsProbeReady = true
+      lyricsLog('foreground probe ready, current =', lyricsForegroundSnapshot.name, lyricsForegroundSnapshot.pid)
+    }
+    applyForegroundApp(lyricsForegroundSnapshot.name)
+    return
+  }
+  // 解析不出 JSON：可能是旧格式的裸进程名，或前台是空（桌面/无窗口）
+  lyricsForegroundSnapshot = null
+  applyForegroundApp(text)
+}
+function applyForegroundApp(rawName) {
+  const name = String(rawName || '').trim()
+  // 自己不算；其余按名单判定
+  const hit = (name && name.toLowerCase() !== 'sylphplay' && isCaptureProcess(name)) ? name : ''
+  if (hit === lyricsCaptureApp) return
+  lyricsCaptureApp = hit
+  lyricsLog('foreground =>', name || '(empty)', hit ? ('capture app, passthrough: ' + hit) : 'normal, interactive')
+  syncLyricsMouseMode()
+  sendToLyrics('lyrics:capture', { app: lyricsCaptureApp, hotkeyOk: lyricsHotkeyOk })
+}
+function startLyricsForegroundProbe() {
+  if (!IS_WIN || lyricsForegroundProbe) return
+  lyricsProbeReady = false
+  try {
+    lyricsForegroundProbe = spawn('powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', FOREGROUND_PROBE_PS],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+    lyricsForegroundProbe.stdout.setEncoding('utf8')
+    lyricsForegroundProbe.stdout.on('data', (chunk) => {
+      lyricsProbeBuf += chunk
+      let nl = lyricsProbeBuf.indexOf('\n')
+      while (nl >= 0) {
+        applyForegroundLine(lyricsProbeBuf.slice(0, nl))
+        lyricsProbeBuf = lyricsProbeBuf.slice(nl + 1)
+        nl = lyricsProbeBuf.indexOf('\n')
+      }
+      // 防御：脚本若输出异常长的一行（超长路径等），丢弃缓冲避免内存增长
+      if (lyricsProbeBuf.length > 16384) lyricsProbeBuf = ''
+    })
+    lyricsForegroundProbe.on('exit', () => { lyricsForegroundProbe = null; lyricsProbeBuf = ''; lyricsProbeReady = false })
+    lyricsForegroundProbe.on('error', () => { lyricsForegroundProbe = null; lyricsProbeReady = false })
+    // Add-Type 首次编译 C# 在部分机器上要 10 秒左右，这里如实提示，避免误以为探针挂了
+    lyricsLog('foreground probe starting (first run compiles C#, may take ~10s)')
+  } catch (e) {
+    lyricsForegroundProbe = null
+    lyricsProbeReady = false
+    lyricsLog('foreground probe failed to start:', e && e.message)
+  }
+}
+function stopLyricsForegroundProbe() {
+  if (lyricsForegroundProbe) {
+    try { lyricsForegroundProbe.kill() } catch (e) {}
+    lyricsForegroundProbe = null
+  }
+  lyricsProbeBuf = ''
+  lyricsForegroundSnapshot = null
+  lyricsProbeReady = false
+  if (lyricsCaptureApp) {
+    lyricsCaptureApp = ''
+    sendToLyrics('lyrics:capture', { app: '', hotkeyOk: lyricsHotkeyOk })
+    syncLyricsMouseMode()
+  }
+}
+// 救命热键：歌词窗口不可聚焦 → 收不到键盘事件，键盘指令只能由主进程全局注册
+function registerLyricsHotkey() {
+  if (lyricsHotkeyOk) return
+  for (const accel of LYRICS_HOTKEY_CANDIDATES) {
+    try {
+      if (globalShortcut.register(accel, () => { toggleLyricsRescue() })) {
+        lyricsHotkeyOk = true
+        lyricsHotkeyActive = accel
+        lyricsLog('rescue hotkey registered:', accel)
+        break
+      }
+    } catch (e) {
+      lyricsLog('rescue hotkey register error:', accel, e && e.message)
+    }
+  }
+  if (!lyricsHotkeyOk) {
+    console.warn('[lyrics-guard] all rescue hotkey candidates are taken; use the first-aid button in the lyrics bar')
+  }
+  sendToLyrics('lyrics:rescue-result', { type: 'hotkey', ok: lyricsHotkeyOk, accel: lyricsHotkeyActive })
+}
+function unregisterLyricsHotkey() {
+  if (!lyricsHotkeyOk) return
+  try { globalShortcut.unregister(lyricsHotkeyActive) } catch (e) {}
+  lyricsHotkeyOk = false
+  lyricsHotkeyActive = ''
+}
+// resizable:false 在 Windows 会连程序内的 setBounds 一并限制，需临时放开再收回
+function setLyricsBoundsLoose(b) {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return
+  lyricsWin.setResizable(true)
+  lyricsWin.setBounds(b)
+  lyricsWin.setResizable(false)
+}
+// 歌词栏的标准高度（与 BrowserWindow 创建时的 height 一致）。
+// 收起面板时直接用这个值兜底，不依赖快照是否还在 —— 否则一旦快照被清空，
+// 窗口就会永远停在面板高度上，看起来像「面板关不掉」。
+const LYRICS_BASE_HEIGHT = 92
+function restoreLyricsWindowSize() {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return
+  const cur = lyricsWin.getBounds()
+  const keep = lyricsBoundsBeforeRescue
+  const bottom = keep ? (keep.y + keep.height) : (cur.y + cur.height)
+  setLyricsBoundsLoose({
+    x: keep ? keep.x : cur.x,
+    y: Math.max(0, bottom - LYRICS_BASE_HEIGHT),
+    width: keep ? keep.width : cur.width,
+    height: LYRICS_BASE_HEIGHT
+  })
+  lyricsBoundsBeforeRescue = null
+  lyricsLog('lyrics bounds restored =>', JSON.stringify(lyricsWin.getBounds()))
+}
+// 展开 / 收起救命面板
+function toggleLyricsRescue(force) {
+  if (!lyricsWin || lyricsWin.isDestroyed()) return
+  const want = (typeof force === 'boolean') ? force : !lyricsRescueOpen
+  if (want === lyricsRescueOpen) return
+  if (want) {
+    lyricsRescueOpen = true
+    // 目标取自常驻探针的最新快照（≤900ms 前的真实前台窗口）。
+    // 不能用现查：查一次要起 PowerShell，几百毫秒的空窗会让用户以为没反应而再按一次。
+    // 也不能在抢焦点之后查：那时前台已经变成歌词窗口自己了。
+    lyricsRescueForeground = lyricsForegroundSnapshot ? { ...lyricsForegroundSnapshot } : null
+    lyricsLog('rescue panel open, target =', lyricsRescueForeground
+      ? (lyricsRescueForeground.name + ' / pid ' + lyricsRescueForeground.pid)
+      : (lyricsProbeReady ? '(no foreground window)' : '(probe not ready yet)'))
+    const b = lyricsWin.getBounds()
+    lyricsBoundsBeforeRescue = { ...b }
+    // 窗口被拖得很窄时按钮会改成竖排，需要更高的面板，否则副标题会被裁掉
+    const panelH = b.width < 430 ? RESCUE_PANEL_HEIGHT_NARROW : RESCUE_PANEL_HEIGHT
+    // 底边固定、向上长高，保证面板完整可见且不改变用户摆放的位置基准
+    setLyricsBoundsLoose({
+      x: b.x,
+      y: Math.max(0, b.y + b.height - panelH),
+      width: b.width,
+      height: panelH
+    })
+    // 关键一步：QEMU 这类程序在「失焦」时才会释放鼠标 grab。
+    // 面板要能点，就必须主动夺取焦点把系统指针放出来 —— 这正是救命链路所需的。
+    lyricsWin.setFocusable(true)
+    lyricsWin.setIgnoreMouseEvents(false)
+    lyricsIgnoreMouse = false
+    if (!lyricsWin.isVisible()) lyricsWin.show()
+    lyricsWin.focus()
+    sendToLyrics('lyrics:rescue', true)
+  } else {
+    lyricsRescueOpen = false
+    sendToLyrics('lyrics:rescue', false)
+    // 恢复纯展示：重新不可聚焦（不再抢任何前台程序的焦点）
+    lyricsWin.setFocusable(false)
+    restoreLyricsWindowSize()
+    syncLyricsMouseMode()
+  }
+}
+function startLyricsInputGuards() {
+  startLyricsTopmostKeeper()
+  startLyricsHoverGuard()
+  // 探针由应用启动时预热并常驻，这里只做幂等兜底（已启动会直接返回）
+  startLyricsForegroundProbe()
+  registerLyricsHotkey()
+  // 普通窗口模式：不穿透，hover / 光标 / 拖拽交给 Chromium 原生处理
+  applyLyricsIgnoreMouse(false)
+  lyricsLog('guards started (interactive mode)')
+}
+function stopLyricsInputGuards() {
+  stopLyricsTopmostKeeper()
+  stopLyricsHoverGuard()
+  unregisterLyricsHotkey()
+  // 面板还开着就完整收起（窗口尺寸一并还原），避免下次显示时停在半开状态
+  if (lyricsRescueOpen) {
+    toggleLyricsRescue(false)
+  } else {
+    lyricsBoundsBeforeRescue = null
+  }
+  lyricsRescueForeground = null
+  lyricsLog('guards stopped')
+}
+// 唤回主窗口（救命按钮 2）
+function focusMainWindowFromLyrics() {
+  setMacDockVisible(true)
+  if (!win || win.isDestroyed()) { createWindow(); return }
+  if (win.isMinimized()) win.restore()
+  win.setSkipTaskbar(false)
+  win.show()
+  win.focus()
+}
+// 打开并置顶任务管理器（救命按钮 1）
+// 任务管理器由 explorer 之外的方式启动时可能带 UIPI 保护，SetWindowPos 失败会如实回报，
+// 由歌词窗口提示用户手动置顶，不静默吞掉失败。
+const TASKMGR_TOPMOST_PS = `
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -Namespace SylphTm -Name Win -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+'@
+Start-Process -FilePath 'taskmgr.exe'
+$hwnd = [IntPtr]::Zero
+for ($i = 0; $i -lt 60; $i++) {
+  Start-Sleep -Milliseconds 200
+  $procs = Get-Process -Name 'Taskmgr' -ErrorAction SilentlyContinue
+  foreach ($p in $procs) {
+    if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $hwnd = $p.MainWindowHandle; break }
+  }
+  if ($hwnd -ne [IntPtr]::Zero) { break }
+}
+if ($hwnd -eq [IntPtr]::Zero) { [Console]::Out.WriteLine('fail:no-window'); exit 0 }
+[void][SylphTm.Win]::ShowWindow($hwnd, 9)
+$ok = [SylphTm.Win]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0003)
+if ($ok) { [Console]::Out.WriteLine('ok') } else { [Console]::Out.WriteLine('fail:topmost') }
+`
+function openTopmostTaskManager() {
+  return new Promise((resolve) => {
+    if (!IS_WIN) { resolve({ ok: false, reason: 'platform' }); return }
+    let child
+    try {
+      child = spawn('powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', TASKMGR_TOPMOST_PS],
+        { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+    } catch (e) {
+      resolve({ ok: false, reason: 'spawn' })
+      return
+    }
+    let out = ''
+    let settled = false
+    const finish = (r) => { if (!settled) { settled = true; resolve(r) } }
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (c) => { out += c })
+    child.on('error', () => finish({ ok: false, reason: 'spawn' }))
+    child.on('exit', () => finish({ ok: out.includes('ok'), reason: out.trim() }))
+    // 兜底：20s 内没有结论就强制结束，避免挂起的 PowerShell 残留
+    setTimeout(() => { try { child.kill() } catch (e) {} finish({ ok: false, reason: 'timeout' }) }, 20000)
+  })
+}
+ipcMain.on('lyrics:rescue-action', async (_e, act) => {
+  if (act === 'taskmgr') {
+    const r = await openTopmostTaskManager()
+    sendToLyrics('lyrics:rescue-result', { type: 'taskmgr', ok: !!r.ok, reason: r.reason || '' })
+    toggleLyricsRescue(false)
+  } else if (act === 'main') {
+    focusMainWindowFromLyrics()
+    sendToLyrics('lyrics:rescue-result', { type: 'main', ok: true, reason: '' })
+    toggleLyricsRescue(false)
+  }
+})
+ipcMain.on('lyrics:rescue-close', () => { toggleLyricsRescue(false) })
+// 工具栏上的急救按钮：不依赖全局热键，热键被占用时仍能打开救命面板
+ipcMain.on('lyrics:rescue-toggle', () => { toggleLyricsRescue() })
+
+/* ------------------------------------------------------------
+   救命面板：强制结束前台窗口
+   ------------------------------------------------------------
+   用于「某个置顶软件失控、盖住一切、连任务管理器都调不出来」的场景。
+   结束策略逐级升级，失败如实回报：
+     1) taskkill /F /T       —— 普通权限
+     2) 提权 taskkill（UAC）  —— 目标以管理员身份运行时才需要
+     3) 提权 wmic terminate   —— 少数进程只认这一种
+   刻意不做内核 / PPL 级绕过：那属于驱动对抗，会触发安全软件拦截，
+   也会让系统进入不稳定状态，不属于「救命」该做的事。
+   系统关键进程与自身进程一律拒绝，避免一键送走桌面。
+   ------------------------------------------------------------ */
+const KILL_DENY = new Set([
+  'system', 'idle', 'registry', 'smss', 'csrss', 'wininit', 'services', 'lsass',
+  'winlogon', 'dwm', 'fontdrvhost', 'svchost', 'taskhostw', 'sihost', 'userinit',
+  'explorer', 'sylphplay', 'electron'
+])
+// 查询当前前台窗口所属进程（含路径，便于用户确认目标）
+function runCmd(file, args, timeoutMs) {
+  return new Promise((resolve) => {
+    execFile(file, args, { windowsHide: true, timeout: timeoutMs || 20000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+      resolve({
+        ok: !err,
+        out: String(stdout || '') + String(stderr || ''),
+        err: err ? String(err.message || '') : ''
+      })
+    })
+  })
+}
+// 目标是否还活着（顺带校验进程名，防止 PID 复用后误杀别的程序）
+function isPidAlive(pid, name) {
+  return new Promise((resolve) => {
+    execFile('tasklist', ['/FI', 'PID eq ' + pid, '/FO', 'CSV', '/NH'], { windowsHide: true, timeout: 8000 }, (err, stdout) => {
+      if (err) { resolve(false); return }
+      const out = String(stdout || '').trim()
+      // 无匹配时中文系统会输出「信息: 没有运行的任务…」，有效行一律以双引号开头
+      if (!out.startsWith('"')) { resolve(false); return }
+      const expect = String(name || '').toLowerCase() + '.exe'
+      resolve(out.toLowerCase().includes(expect))
+    })
+  })
+}
+// 提权执行 taskkill：返回 { canceled } 或 { ok }
+async function killElevated(pid) {
+  const ps = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+  $p = Start-Process -FilePath 'taskkill.exe' -ArgumentList '/F','/T','/PID','${pid}' -Verb RunAs -Wait -PassThru
+  Write-Output ('EXIT:' + $p.ExitCode)
+} catch {
+  Write-Output 'CANCELED'
+}
+`
+  const r = await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps], 60000)
+  if (/CANCELED/.test(r.out)) return { canceled: true }
+  return { ok: /EXIT:0/.test(r.out) }
+}
+// 提权执行 wmic terminate（个别进程只认这个通道）
+async function killByWmic(pid) {
+  const ps = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+  $p = Start-Process -FilePath 'wmic.exe' -ArgumentList 'process','where','processid=${pid}','call','terminate' -Verb RunAs -Wait -PassThru
+  Write-Output ('EXIT:' + $p.ExitCode)
+} catch {
+  Write-Output 'CANCELED'
+}
+`
+  const r = await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps], 60000)
+  if (/CANCELED/.test(r.out)) return { canceled: true }
+  return { ok: /EXIT:0/.test(r.out) }
+}
+async function killProcessHard(pid, name) {
+  // 1) 普通权限
+  let r = await runCmd('taskkill', ['/F', '/T', '/PID', String(pid)])
+  if (r.ok) return { ok: true, method: 'taskkill' }
+  // 2) 提权（UAC）：目标以管理员身份运行时会走到这里
+  let e = await killElevated(pid)
+  if (e.canceled) return { ok: false, reason: 'uac-canceled' }
+  if (e.ok) return { ok: true, method: 'elevated' }
+  // 3) wmic 兜底
+  e = await killByWmic(pid)
+  if (e.canceled) return { ok: false, reason: 'uac-canceled' }
+  if (e.ok) return { ok: true, method: 'wmic' }
+  // 4) 复查：某些进程报错但其实已经死了
+  const alive = await isPidAlive(pid, name)
+  if (!alive) return { ok: true, method: 'gone' }
+  return { ok: false, reason: 'protected' }
+}
+ipcMain.handle('lyrics:foreground-info', async () => {
+  // 只认「打开面板那一刻」记录的探针快照。
+  // 面板已经抢走焦点，任何实时查询都只会查到歌词窗口自己，等于自欺欺人。
+  const info = lyricsRescueForeground
+  if (!info) return { ok: false, reason: 'no-snapshot', probeReady: lyricsProbeReady }
+  const nm = String(info.name || '').toLowerCase()
+  const denied = KILL_DENY.has(nm) || Number(info.pid) === process.pid
+  lyricsLog('foreground-info =>', info.name, info.pid, denied ? '(protected)' : '')
+  return {
+    ok: true,
+    name: info.name,
+    pid: info.pid,
+    path: info.path || '',
+    title: info.title || '',
+    denied,
+    denyReason: denied ? '系统关键进程或本程序自身，已拒绝结束' : ''
+  }
+})
+ipcMain.handle('lyrics:kill-foreground', async (_e, payload) => {
+  const pid = Number(payload && payload.pid)
+  const name = String((payload && payload.name) || '')
+  if (!pid || !name) return { ok: false, reason: 'bad-target' }
+  if (KILL_DENY.has(name.toLowerCase()) || pid === process.pid) return { ok: false, reason: 'denied' }
+  // 执行前复查：前后台切换可能已让 PID 指向别的进程
+  const alive = await isPidAlive(pid, name)
+  if (!alive) return { ok: false, reason: 'gone' }
+  const res = await killProcessHard(pid, name)
+  lyricsLog('kill result:', name, pid, JSON.stringify(res))
+  return res
 })
 
 // 递归扫描目录收集媒体文件
@@ -434,6 +1015,16 @@ function createWindow() {
   })
   // 显式退出时才真正关闭主窗口时同步销毁桌面歌词窗口（否则它作为独立窗口会残留并阻止退出）
   win.on('closed', () => { if (lyricsWin && !lyricsWin.isDestroyed()) lyricsWin.close() })
+  // Windows：Win+D / 显示桌面后，Chromium 内部认为窗口状态突变需要"请求注意力"，
+  // 就给任务栏发 FLASHW 红色闪烁。这是经典 Electron 毛病——正常运行中被系统隐藏
+  // 不该闪，只有刚启动没获过焦点时闪才有意义。blur/hide/show 都强制清掉。
+  if (IS_WIN) {
+    const clearFlash = () => { try { win.flashFrame(false) } catch (_) {} }
+    win.on('blur', clearFlash)
+    win.on('hide', clearFlash)
+    win.on('show', clearFlash)
+    win.on('restore', clearFlash)
+  }
   // 关闭时保存窗口状态；根据「后台播放」开关决定：隐藏到托盘继续播放，或真正退出
   win.on('close', (e) => {
     saveWindowState()
@@ -899,6 +1490,9 @@ app.whenReady().then(() => {
   powerSaveBlocker.start('prevent-app-suspension')
   createWindow()
   createTray()   // 托盘：关闭到托盘后提供恢复与退出入口
+  // 预热前台探针：Add-Type 首轮编译 C# 在部分机器上要 10 秒左右。
+  // 提前启动并常驻（不随歌词窗口显隐重启），用户第一次按救命热键时快照已就绪。
+  startLyricsForegroundProbe()
   // 首次启动即作为默认打开方式被调用：Windows/Linux 走 argv，
   // macOS 走 open-file 事件（就绪前已入队 pendingOpenFiles），两者合并后发给渲染层
   const startupFiles = [...pendingOpenFiles.splice(0), ...mediaFromArgv(process.argv)]
@@ -1033,6 +1627,9 @@ let dlcAbort = null
 app.on('before-quit', () => {
   dlcCancelled = true
   if (dlcAbort) { try { dlcAbort.abort() } catch (e) {} }
+  // 释放歌词窗口占用的资源：全局热键、置顶保持、前台探测子进程
+  try { stopLyricsInputGuards() } catch (e) {}
+  try { stopLyricsForegroundProbe() } catch (e) {}
 })
 
 // 清理下载中间产物：zip 本体、断点文件与历史分片残留

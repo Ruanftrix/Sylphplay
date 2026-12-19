@@ -39,6 +39,12 @@ const DEFAULT_SETTINGS = {
   speedMax: 4,                // 倍速滑块最大值
   expLyricsFill: false,       // 歌词逐字渐变填充
   expAutoLyrics: false,        // 本地歌词缺失时自动联网查找（LRCLIB，免费无需账户）
+  expAdvancedMode: false,      // 高级模式（底座开关，启用后重启生效）
+  expDesktopLyricsVertical: false,  // 高级模式：桌面歌词竖排
+  // —— 高级模式：子播放列表 ——
+  subPlaylists: {},            // { name: [{path,name,type,size}, ...] }  主列表不存这里，始终是 S.queue
+  activeSub: '',               // 当前激活的子列表名，空 = 主列表
+  subCurrentIndex: {},         // { name: number } 每个子列表的播放索引（切换时恢复）
   natQuiet: false,             // 国庆彩蛋：临时切回默认深浅主题
   _natActive: false            // 国庆彩蛋是否激活（真实日期 或 `--101` 触发，内存标志）
 }
@@ -51,8 +57,13 @@ const TYPE_META = {
 
 /* ---------- 内部状态 ---------- */
 const S = {
-  queue: [],        // [{path,name,type,size}]
+  queue: [],        // [{path,name,type,size}] —— 当前激活列表（主列表 或 当前子列表）
   current: -1,
+  // 主列表内存快照：切到子列表时把主列表暂存在这里，切回来直接还原。
+  // 刻意不从 localStorage 回读 —— 任何写盘时序（renderQueue 内部 saveQueue 等）都可能
+  // 把子列表内容写进 QUEUE_KEY，回读就会把主列表覆盖成子列表，这是必须避免的。
+  mainQueue: [],
+  mainCurrent: -1,
   playing: false,
   settings: { ...DEFAULT_SETTINGS },
   imgZoom: 1,       // 图片缩放倍率
@@ -120,6 +131,8 @@ const UI = {
   queueList: $('#queue-list'),
   qCount: $('#q-count'),
   qEmpty: $('#q-empty'),
+  subSelector: $('#sub-selector'),
+  subManage: $('#sub-manage'),
   empty: $('#empty'),
   imageEl: $('#image-el'),
   imageStage: $('#image-stage'),
@@ -503,7 +516,7 @@ const Lyrics = {
 
   // 根据设置的行数调整歌词容器高度（一行 ≈ 37px）
   applyLines() {
-    const n = Math.max(3, Math.min(12, parseInt(S.settings.lyricsLines) || 7))
+    const n = Math.max(1, parseInt(S.settings.lyricsLines) || 7)
     UI.lyrics.style.height = (n * 37) + 'px'
   },
 
@@ -829,6 +842,11 @@ function loadMediaNow(idx) {
   stopCurrent()
   const item = S.queue[idx]
   S.current = idx
+  // 子列表模式：每次切歌同步 subCurrentIndex，保证重启/切换回来不会跳到旧位置
+  if (S.settings.expAdvancedMode && S.settings.activeSub) {
+    S.settings.subCurrentIndex[S.settings.activeSub] = idx
+    saveSubPlaylists()
+  }
   S.curPath = item.path
   const type = item.type
 
@@ -1360,6 +1378,12 @@ let queueRestored = false   // restoreQueue 完成前禁止写盘：否则启动
 function saveQueue() {
   if (!queueRestored) return
   const arr = S.queue.map(q => ({ path: q.path, name: q.name, type: q.type, size: q.size || 0, url: !!q.url }))
+  // 子列表模式：存进 subPlaylists，主列表始终存 QUEUE_KEY
+  if (S.settings.expAdvancedMode && S.settings.activeSub) {
+    S.settings.subPlaylists[S.settings.activeSub] = arr
+    saveSubPlaylists()
+    return
+  }
   try {
     if (arr.length) localStorage.setItem(QUEUE_KEY, JSON.stringify(arr))
     else localStorage.removeItem(QUEUE_KEY)
@@ -1374,7 +1398,348 @@ function restoreQueue() {
       if (Array.isArray(arr)) S.queue = arr.filter(q => q && q.path && q.type)
     }
   } catch (e) {}
+  // 快照一份主列表：启动完成前它是「主列表」的唯一权威副本
+  S.mainQueue = S.queue.map(q => ({ ...q }))
+  S.mainCurrent = -1
   queueRestored = true
+}
+
+/* ============================================================
+   通用自绘弹窗（替代浏览器原生 prompt / confirm / alert）
+   ------------------------------------------------------------
+   原生弹窗无法跟随应用主题，也无法在提交前拦截非法输入，
+   在 Electron 里还会让渲染进程的交互反馈整体中断。
+   这里统一使用项目已有的 .modal-mask / .modal 体系：
+   打开即聚焦全选、Enter 提交、Esc 取消、点遮罩取消、错误就地提示。
+   ============================================================ */
+function dlgInput(opts) {
+  const o = opts || {}
+  return new Promise((resolve) => {
+    const mask = document.createElement('div')
+    mask.className = 'modal-mask open'
+    mask.innerHTML = `
+      <div class="modal dlg">
+        <div class="modal-head"><span>${escapeHtml(o.title || '输入')}</span></div>
+        <div class="modal-body">
+          ${o.label ? `<div class="dlg-label">${escapeHtml(o.label)}</div>` : ''}
+          <input class="dlg-input" type="text" maxlength="${o.maxlength || 40}" placeholder="${escapeHtml(o.placeholder || '')}" />
+          <div class="dlg-error"></div>
+        </div>
+        <div class="modal-foot dlg-foot">
+          <button class="btn ghost" data-act="cancel">取消</button>
+          <button class="btn primary" data-act="ok">${escapeHtml(o.okText || '确定')}</button>
+        </div>
+      </div>`
+    const input = mask.querySelector('.dlg-input')
+    const errBox = mask.querySelector('.dlg-error')
+    input.value = o.value || ''
+    let done = false
+    const finish = (val) => {
+      if (done) return
+      done = true
+      document.removeEventListener('keydown', onKey, true)
+      mask.remove()
+      resolve(val)
+    }
+    const showError = (msg) => {
+      errBox.textContent = msg || ''
+      input.classList.toggle('invalid', !!msg)
+    }
+    const commit = () => {
+      const v = input.value
+      if (typeof o.validate === 'function') {
+        const msg = o.validate(v)
+        if (msg) { showError(msg); input.focus(); return }
+      }
+      finish(v)
+    }
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(null) }
+      else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); commit() }
+    }
+    document.addEventListener('keydown', onKey, true)
+    mask.querySelector('[data-act="ok"]').addEventListener('click', commit)
+    mask.querySelector('[data-act="cancel"]').addEventListener('click', () => finish(null))
+    input.addEventListener('input', () => { if (errBox.textContent) showError('') })
+    mask.addEventListener('mousedown', (e) => { if (e.target === mask) finish(null) })
+    document.body.appendChild(mask)
+    // 打开即聚焦并全选：重命名场景用户可直接覆盖原名称
+    requestAnimationFrame(() => { input.focus(); input.select() })
+  })
+}
+function dlgConfirm(opts) {
+  const o = opts || {}
+  return new Promise((resolve) => {
+    const mask = document.createElement('div')
+    mask.className = 'modal-mask open'
+    mask.innerHTML = `
+      <div class="modal dlg">
+        <div class="modal-head"><span>${escapeHtml(o.title || '确认')}</span></div>
+        <div class="modal-body"><div class="dlg-msg">${escapeHtml(o.message || '')}</div></div>
+        <div class="modal-foot dlg-foot">
+          <button class="btn ghost" data-act="cancel">取消</button>
+          <button class="btn ${o.danger ? 'danger' : 'primary'}" data-act="ok">${escapeHtml(o.okText || '确定')}</button>
+        </div>
+      </div>`
+    let done = false
+    const finish = (val) => {
+      if (done) return
+      done = true
+      document.removeEventListener('keydown', onKey, true)
+      mask.remove()
+      resolve(val)
+    }
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false) }
+      else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); finish(true) }
+    }
+    document.addEventListener('keydown', onKey, true)
+    mask.querySelector('[data-act="ok"]').addEventListener('click', () => finish(true))
+    mask.querySelector('[data-act="cancel"]').addEventListener('click', () => finish(false))
+    mask.addEventListener('mousedown', (e) => { if (e.target === mask) finish(false) })
+    document.body.appendChild(mask)
+    requestAnimationFrame(() => {
+      const b = mask.querySelector('[data-act="ok"]')
+      if (b) b.focus()
+    })
+  })
+}
+
+/* ============ 高级模式：子播放列表 ============ */
+const SUB_KEY = 'sylph:subPlaylists'
+const SUB_ACTIVE_KEY = 'sylph:activeSub'
+function saveSubPlaylists() {
+  try {
+    const data = JSON.stringify({
+      subs: S.settings.subPlaylists,
+      currentIdx: S.settings.subCurrentIndex
+    })
+    localStorage.setItem(SUB_KEY, data)
+  } catch (e) {}
+}
+function restoreSubPlaylists() {
+  try {
+    const raw = localStorage.getItem(SUB_KEY)
+    if (raw) {
+      const d = JSON.parse(raw)
+      S.settings.subPlaylists = d.subs || {}
+      S.settings.subCurrentIndex = d.currentIdx || {}
+    }
+    S.settings.activeSub = localStorage.getItem(SUB_ACTIVE_KEY) || ''
+  } catch (e) {}
+}
+// 切换前把当前 S.queue 存回它所属的容器：
+//   activeSub 非空 → 写回该子列表（subPlaylists）
+//   activeSub 为空 → 写回主列表内存快照（mainQueue，不碰 localStorage 回读路径）
+function stashCurrentQueue() {
+  const snapshot = S.queue.map(q => ({ path: q.path, name: q.name, type: q.type, size: q.size || 0, url: !!q.url }))
+  if (S.settings.activeSub) {
+    S.settings.subPlaylists[S.settings.activeSub] = snapshot
+    S.settings.subCurrentIndex[S.settings.activeSub] = S.current
+  } else {
+    S.mainQueue = snapshot
+    S.mainCurrent = S.current
+  }
+}
+function switchToSub(name) {
+  console.log('[sub-selector] switchToSub called, target=', name, 'current activeSub=', S.settings.activeSub)
+  // 存当前
+  stashCurrentQueue()
+  // 切换
+  S.settings.activeSub = name || ''
+  localStorage.setItem(SUB_ACTIVE_KEY, S.settings.activeSub)
+  saveSubPlaylists()
+  // 清搜索/筛选状态（跨子列表后旧关键词/筛选失效，避免新列表被错误筛选）
+  S.qSearch = ''
+  const qsBox = $('#q-search')
+  if (qsBox) { qsBox.value = ''; qsBox.closest('.q-search')?.classList.remove('has-text') }
+  // 应用新列表：主列表从内存快照还原，绝不回读 localStorage
+  if (S.settings.activeSub) {
+    S.queue = (S.settings.subPlaylists[S.settings.activeSub] || []).map(q => ({ ...q }))
+    S.current = S.settings.subCurrentIndex[S.settings.activeSub] ?? -1
+  } else {
+    S.queue = S.mainQueue.map(q => ({ ...q }))
+    S.current = S.mainCurrent
+  }
+  if (S.current < 0 && S.queue.length) S.current = 0
+  stopPlayback()
+  renderQueue()
+  updateSubSelectorUI()
+  toast(S.settings.activeSub ? `已切换到「${S.settings.activeSub}」` : '已切回主列表')
+  console.log('[sub-selector] switchToSub done, queue length=', S.queue.length, 'current=', S.current)
+}
+function createSubPlaylist(name) {
+  if (!name || !name.trim()) { toast('请输入子列表名'); return false }
+  name = name.trim()
+  if (name === '主列表' || name === '全部') { toast('保留名，请换一个'); return false }
+  if (S.settings.subPlaylists[name]) { toast('已存在同名子列表'); return false }
+  S.settings.subPlaylists[name] = []
+  S.settings.subCurrentIndex[name] = -1
+  saveSubPlaylists()
+  // 只创建、不自动切换：切换会 stopPlayback 打断正在播放的内容，
+  // 而且会立刻把界面换成空列表，让人误以为主列表的曲目丢了。
+  updateSubSelectorUI()
+  toast(`已创建「${name}」，可在下拉框切换过去`)
+  return true
+}
+function renameSubPlaylist(oldName, newName) {
+  if (!newName || !newName.trim()) { toast('请输入新名称'); return false }
+  newName = newName.trim()
+  if (newName === '主列表' || newName === '全部' || newName === oldName) { toast('无效名称'); return false }
+  if (S.settings.subPlaylists[newName]) { toast('已存在同名子列表'); return false }
+  // 如果重命名的是当前激活的，先 stash 防止丢失
+  if (S.settings.activeSub === oldName) stashCurrentQueue()
+  S.settings.subPlaylists[newName] = S.settings.subPlaylists[oldName]
+  S.settings.subCurrentIndex[newName] = S.settings.subCurrentIndex[oldName] ?? -1
+  delete S.settings.subPlaylists[oldName]
+  delete S.settings.subCurrentIndex[oldName]
+  if (S.settings.activeSub === oldName) S.settings.activeSub = newName
+  saveSubPlaylists()
+  localStorage.setItem(SUB_ACTIVE_KEY, S.settings.activeSub)
+  renderQueue()
+  updateSubSelectorUI()
+  toast(`已重命名为「${newName}」`)
+  return true
+}
+function deleteSubPlaylist(name) {
+  if (!S.settings.subPlaylists[name]) return false
+  // 先切走再删除：switchToSub 内部的 stashCurrentQueue 会把当前队列写回该子列表，
+  // 若先删除再切换，写回动作会把刚删掉的列表「复活」成一个空壳条目。
+  if (S.settings.activeSub === name) switchToSub('')
+  delete S.settings.subPlaylists[name]
+  delete S.settings.subCurrentIndex[name]
+  saveSubPlaylists()
+  updateSubSelectorUI()
+  toast(`已删除「${name}」`)
+  return true
+}
+function stopPlayback() {
+  if (currentMedia) {
+    try { currentMedia.pause() } catch (_) {}
+    try { currentMedia.removeAttribute('src'); currentMedia.load() } catch (_) {}
+  }
+  S.playing = false
+  S.current = -1
+  setPlayIcon(false)
+  pushDesktopLyric('')
+  Lyrics.clear()
+}
+function updateSubSelectorUI() {
+  const adv = !!S.settings.expAdvancedMode
+  console.log('[sub-selector] updateSubSelectorUI called, expAdvancedMode=', S.settings.expAdvancedMode, '→ adv=', adv, 'subSelector exists=', !!UI.subSelector, 'subManage exists=', !!UI.subManage)
+  // HTML 里原生写了 hidden 属性 → 必须先 removeAttribute 否则 CSS 永远藏着
+  if (UI.subSelector) {
+    if (adv) {
+      UI.subSelector.removeAttribute('hidden')
+      UI.subSelector.style.display = ''
+      const names = Object.keys(S.settings.subPlaylists).sort()
+      UI.subSelector.innerHTML = '<option value="">主列表</option>' +
+        names.map(n => `<option value="${escapeHtml(n)}" ${S.settings.activeSub === n ? 'selected' : ''}>${escapeHtml(n)}</option>`).join('')
+      console.log('[sub-selector] subSelector shown, options count=', names.length)
+    } else {
+      UI.subSelector.setAttribute('hidden', '')
+      console.log('[sub-selector] subSelector hidden')
+    }
+  }
+  if (UI.subManage) {
+    if (adv) { UI.subManage.removeAttribute('hidden'); UI.subManage.style.display = ''; console.log('[sub-selector] subManage shown') }
+    else      { UI.subManage.setAttribute('hidden', ''); console.log('[sub-selector] subManage hidden') }
+  }
+  // 高级模式下队列面板变宽（子列表下拉 + 管理按钮占了空间，也给更多文字预算）
+  document.body.classList.toggle('adv-queue', adv)
+}
+// 子列表管理弹窗：创建 / 重命名 / 删除
+function openSubManager() {
+  console.log('[sub-selector] openSubManager called')
+  const names = Object.keys(S.settings.subPlaylists).sort()
+  console.log('[sub-selector] subPlaylists keys:', names, 'activeSub:', S.settings.activeSub)
+  const rows = names.length
+    ? names.map(n => `
+        <div class="sub-row" data-name="${escapeHtml(n)}">
+          <span class="sub-name">${escapeHtml(n)}</span>
+          <span class="sub-count">${S.settings.subPlaylists[n].length} 项</span>
+          <div class="sub-actions">
+            <button class="btn ghost sm" data-act="switch"><i class="fa-solid fa-right-left"></i> 切换</button>
+            <button class="btn ghost sm" data-act="rename"><i class="fa-solid fa-pen"></i> 重命名</button>
+            <button class="btn ghost sm danger" data-act="delete"><i class="fa-solid fa-trash"></i> 删除</button>
+          </div>
+        </div>`).join('')
+    : `<div style="color:var(--text-dim); font-size:13px; text-align:center; padding:16px 0;">还没有子列表</div>`
+
+  console.log('[sub-selector] building mask, rows length=', rows.length, 'body children count=', document.body.children.length)
+  const mask = document.createElement('div')
+  mask.className = 'modal-mask open'
+  mask.innerHTML = `
+    <div class="modal sub-modal">
+      <div class="modal-head"><i class="fa-solid fa-layer-group" style="color:var(--accent)"></i> 子播放列表管理</div>
+      <div class="modal-body" style="padding: 12px 18px;">
+        <div class="sub-list">${rows}</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn ghost" id="subm-close">关闭</button>
+        <button class="btn primary" id="subm-new"><i class="fa-solid fa-plus"></i> 新建子列表</button>
+      </div>
+    </div>`
+  console.log('[sub-selector] mask created, innerHTML length=', mask.innerHTML.length)
+  document.body.appendChild(mask)
+  console.log('[sub-selector] mask appended to body, body children count=', document.body.children.length)
+  mask.addEventListener('click', (e) => { if (e.target === mask) mask.remove() })
+  mask.querySelector('#subm-close').onclick = () => mask.remove()
+  mask.querySelector('#subm-new').onclick = async () => {
+    const name = await dlgInput({
+      title: '新建子播放列表',
+      label: '名称不能为空，也不能与已有子列表重名',
+      placeholder: '例如：今日必听',
+      okText: '创建',
+      maxlength: 24,
+      validate: (v) => {
+        const t = v.trim()
+        if (!t) return '名称不能为空'
+        if (t === '主列表' || t === '全部') return '「主列表」「全部」是保留名，请换一个'
+        if (S.settings.subPlaylists[t]) return '已存在同名子列表'
+        return null
+      }
+    })
+    if (name == null) return
+    if (createSubPlaylist(name)) { mask.remove(); openSubManager() }
+  }
+  mask.querySelectorAll('.sub-row').forEach(row => {
+    const n = row.dataset.name
+    row.querySelector('[data-act="switch"]').onclick = () => { mask.remove(); switchToSub(n) }
+    row.querySelector('[data-act="rename"]').onclick = async () => {
+      const nn = await dlgInput({
+        title: '重命名子播放列表',
+        label: `把「${n}」重命名为`,
+        value: n,
+        okText: '重命名',
+        maxlength: 24,
+        validate: (v) => {
+          const t = v.trim()
+          if (!t) return '名称不能为空'
+          if (t === n) return '与原名称相同，无需修改'
+          if (t === '主列表' || t === '全部') return '「主列表」「全部」是保留名，请换一个'
+          if (S.settings.subPlaylists[t]) return '已存在同名子列表'
+          return null
+        }
+      })
+      if (nn == null) return
+      if (renameSubPlaylist(n, nn.trim())) { mask.remove(); openSubManager() }
+    }
+    row.querySelector('[data-act="delete"]').onclick = async () => {
+      const count = (S.settings.subPlaylists[n] || []).length
+      const ok = await dlgConfirm({
+        title: '删除子播放列表',
+        message: `确定删除「${n}」？列表内的 ${count} 首曲目会一并清除，此操作不可撤销。`,
+        okText: '删除',
+        danger: true
+      })
+      if (!ok) return
+      deleteSubPlaylist(n)
+      mask.remove()
+      if (S.settings.expAdvancedMode) openSubManager()
+    }
+  })
+  console.log('[sub-selector] openSubManager done, modal opened')
 }
 function addToQueue(items) {
   if (!items || !items.length) return
@@ -2021,7 +2386,7 @@ function closeInfo() { UI.infoMask.classList.remove('open') }
 window.addEventListener('wheel', (e) => {
   // 图片区域滚轮已由 imageStage 处理 Ctrl 缩放；此处处理视频/音频的普通滚轮与 Shift 滚动
   const t = e.target
-  const onControls = t.closest && (t.closest('#controlbar') || t.closest('#topbar') || t.closest('.panel') || t.closest('.modal-mask'))
+  const onControls = t.closest && (t.closest('#controlbar') || t.closest('#topbar') || t.closest('.panel') || t.closest('.modal-mask') || t.closest('#lyrics-wrap') || t.closest('#lyrics'))
   if (onControls) return
   if (!S.settings) return
   const type = activeType()
@@ -2078,7 +2443,14 @@ const SETTING_DEFS = [
   // 音乐
   { tab: 'music', key: 'lyricsEnabled', label: '显示歌词', desc: '主歌词开关；关闭时主窗口不显示歌词（回到频谱），桌面歌词也一并关闭', render: s => toggle('lyricsEnabled', s.lyricsEnabled) },
   { tab: 'music', key: 'vizEnabled', label: '音频可视化', desc: '播放时显示频谱；歌曲没有可用歌词（或「显示歌词」已关闭）时也会显示频谱 —— 属正常现象', render: s => toggle('vizEnabled', s.vizEnabled) },
-  { tab: 'music', key: 'lyricsLines', label: '歌词显示行数', desc: '歌词页一屏显示多少行', render: () => `<input class="set-range rng-lines" type="range" min="3" max="12" value="${S.settings.lyricsLines}"><span class="set-val" id="val-lyricsLines">${S.settings.lyricsLines} 行</span>` },
+  { tab: 'music', key: 'lyricsLines', label: '歌词显示行数', desc: '歌词页一屏显示多少行',
+    render: s => {
+      if (s.expAdvancedMode) {
+        return `<input class="set-text rng-lines" data-k="lyricsLines" type="number" min="1" step="1" value="${S.settings.lyricsLines}" style="width:64px;"><span class="set-val">行</span>`
+      }
+      return `<input class="set-range rng-lines" type="range" min="3" max="15" value="${S.settings.lyricsLines}"><span class="set-val" id="val-lyricsLines">${S.settings.lyricsLines} 行</span>`
+    }
+  },
   { tab: 'music', key: 'desktopLyrics', label: '桌面歌词栏', desc: '置顶小窗显示当前歌词，可拖动，悬停调节字号/颜色；需先开启「显示歌词」', render: s => toggle('desktopLyrics', s.desktopLyrics, !s.lyricsEnabled) },
   // 视频
   { tab: 'video', key: 'seekStep', label: '方向键步进·短(秒)', desc: '←→ 快进/退', render: () => sel('seekStep', [[3, '3 秒'], [5, '5 秒'], [10, '10 秒'], [30, '30 秒']], S.settings.seekStep) },
@@ -2094,6 +2466,8 @@ const SETTING_DEFS = [
   { tab: 'experimental', key: 'speedMax', label: '倍速滑块·最大值', desc: '滑块拖动到最右的速度', render: s => `<div class="exp-io">× <input class="set-text rng-speedmax" data-k="speedMax" type="number" min="0.05" step="0.05" value="${S.settings.speedMax}"></div>` },
   { tab: 'experimental', key: 'expLyricsFill', label: '实验：歌词逐字渐变填充', desc: '歌词逐条播放，当前行文字自左向右逐字填充高亮（非卡拉OK歌词也生效）', render: s => toggle('expLyricsFill', s.expLyricsFill) },
   { tab: 'experimental', key: 'expAutoLyrics', label: '实验：自动寻找缺失歌词', desc: '本地歌词缺失时，联网从 LRCLIB（免费、无需账户）查找，且要求歌词版本与歌曲时长匹配；未找到或请求失败则保持默认频谱页', render: s => toggle('expAutoLyrics', s.expAutoLyrics) },
+  { tab: 'experimental', key: 'expAdvancedMode', label: '实验：高级模式', desc: '启用高级模式入口（重启应用后生效）', render: s => toggle('expAdvancedMode', s.expAdvancedMode) },
+  { tab: 'experimental', key: 'expDesktopLyricsVertical', label: '实验：桌面歌词竖排', desc: '歌词改为纵向排列，适合长句；需先开启「高级模式」+「桌面歌词栏」', when: s => s.expAdvancedMode, render: s => toggle('expDesktopLyricsVertical', s.expDesktopLyricsVertical) },
   { tab: 'experimental', key: 'dlc', label: '实验：强制对齐 DLC', desc: '字级歌词强制对齐工具（Python 引擎），下载后即可在主播放器中使用', when: () => IS_WIN && !IS_X86, render: () => `
     <div class="dlc-box">
       <div id="dlc-control" class="dlc-control"></div>
@@ -2569,8 +2943,11 @@ async function initDlcControl() {
 }
 // 下载进度：下方小字显示当前阶段，右侧统计显示「速度 · 已下载 / 总大小」
 window.sylph.onDlcProgress((p) => {
-  if (!p || p.phase === 'done') return
   const box = document.getElementById('dlc-progress')
+  if (!p || p.phase === 'done') {
+    if (box) { box.hidden = true; box.textContent = '' }
+    return
+  }
   if (box) { box.textContent = '· ' + (p.message || ''); box.hidden = false }
   const el = document.getElementById('dlc-stat')
   if (!el) return
@@ -2610,14 +2987,22 @@ function bindSettingEvents() {
           const L = (Lyrics.lines.length && idx >= 0) ? Lyrics.lines[idx] : null
           if (L) { pushDesktopLyric(L.text, L); Lyrics.updateFill(currentMedia ? currentMedia.currentTime : 0) }
           else pushDesktopLyric('')
+          // 启动/切换时推竖排状态给歌词窗口
+          if (c.checked && window.sylph.lyricsStyle) window.sylph.lyricsStyle({ vertical: !!S.settings.expDesktopLyricsVertical })
         }
         if (key === 'trayOnClose') window.sylph.setTrayOnClose(c.checked)
         if (key === 'videoTopmost') window.sylph.setAlwaysOnTop(c.checked)
         if (key === 'expSpeedSlider') applySpeedControl()
         if (key === 'expLyricsFill') Lyrics.applyFill()
         if (key === 'natQuiet') applyNationalTheme()   // 国庆彩蛋：切回/恢复默认深浅主题
-        if (key === 'bgAlways' || key === 'desktopLyrics' || key === 'expLyricsFill')
-          window.sylph.setBackgroundThrottle(bgThrottleAllowed())   // 逐字填充/全局偏好 → 同步后台节流
+        if (key === 'expAdvancedMode') {
+          console.log('[sub-selector] expAdvancedMode changed to:', c.checked, 'old was:', !c.checked)
+          toast('高级模式已保存，重启应用后生效')
+          updateSubSelectorUI()  // 立即刷新子列表下拉/管理按钮显隐（虽然后续需重启才能完整用，但 UI 开关即时反馈）
+        }
+        if (key === 'expDesktopLyricsVertical') {
+          if (S.settings.desktopLyrics && window.sylph.lyricsStyle) window.sylph.lyricsStyle({ vertical: c.checked })
+        }
       } else if (c.type === 'color') {
         S.settings[key] = c.value
         applyAccent()
@@ -2778,8 +3163,39 @@ function init() {
   Ctrl.init()
   initSeekPreview()
   S.queueView = localStorage.getItem('sylph:qview') === 'grid' ? 'grid' : 'list'
-  restoreQueue()   // 恢复上次的队列
+  restoreQueue()   // 恢复上次的队列（内部同时把主列表快照进 S.mainQueue）
+  // 高级模式：子播放列表恢复（启动时自动切回上次激活的子列表）
+  restoreSubPlaylists()
+  const wantSub = !!(S.settings.expAdvancedMode && S.settings.activeSub && S.settings.subPlaylists[S.settings.activeSub])
+  if (wantSub) {
+    // 主列表已由 restoreQueue 快照到 S.mainQueue，这里直接换成目标子列表
+    S.queue = S.settings.subPlaylists[S.settings.activeSub].map(q => ({ ...q }))
+    S.current = S.settings.subCurrentIndex[S.settings.activeSub] ?? -1
+    if (S.current < 0 && S.queue.length) S.current = 0
+  } else if (S.settings.activeSub) {
+    // 高级模式已关闭，或记录的子列表已被删除 → 回落主列表，
+    // 否则子列表内容会被当成主列表写进 QUEUE_KEY
+    S.settings.activeSub = ''
+    localStorage.setItem(SUB_ACTIVE_KEY, '')
+  }
   renderQueue()
+  // 高级模式：子列表选择器 UI + 事件
+  console.log('[sub-selector] init: about to call updateSubSelectorUI, UI exists:', !!UI.subSelector, !!UI.subManage)
+  updateSubSelectorUI()
+  if (UI.subSelector) {
+    UI.subSelector.addEventListener('change', () => {
+      console.log('[sub-selector] dropdown changed to:', UI.subSelector.value)
+      const v = UI.subSelector.value
+      switchToSub(v)
+    })
+  }
+  if (UI.subManage) {
+    UI.subManage.addEventListener('click', () => {
+      console.log('[sub-selector] subManage button clicked')
+      openSubManager()
+    })
+    console.log('[sub-selector] subManage click listener attached')
+  }
   // 队列有内容则自动展开队列面板，否则收拢（同时让主内容让位，不覆盖右侧）
   UI.queuePanel.classList.toggle('open', S.queue.length > 0)
   document.body.classList.toggle('with-queue', S.queue.length > 0)

@@ -40,6 +40,7 @@ contextBridge.exposeInMainWorld('sylph', {
   onLyricsStyle: (cb) => ipcRenderer.on('lyrics:style', (_e, s) => cb(s)),
   lyricsClose: () => ipcRenderer.send('lyrics-ui-close'),
   lyricsStyle: (s) => ipcRenderer.send('lyrics-ui-style', s),
+  lyricsSetVertical: (v) => ipcRenderer.send('lyrics:set-vertical', !!v),
   lyricsWidth: (w) => ipcRenderer.send('lyrics-ui-width', w),
   lyricsCenter: () => ipcRenderer.send('lyrics-center'),
   lyricsPos: () => ipcRenderer.invoke('lyrics:pos'),
@@ -49,6 +50,18 @@ contextBridge.exposeInMainWorld('sylph', {
   onLyricsControl: (cb) => ipcRenderer.on('lyrics-ctl', (_e, a) => cb(a)),
   lyricsPlayState: (p) => ipcRenderer.send('lyrics:playstate', p),
   onLyricsPlayState: (cb) => ipcRenderer.on('lyrics:playstate', (_e, p) => cb(p)),
+  // 输入护栏：前台独占输入程序状态、救命面板开关与结果
+  onLyricsCapture: (cb) => ipcRenderer.on('lyrics:capture', (_e, s) => cb(s)),
+  // 主进程兜底：光标明确离开歌词窗口时清除残留的悬停态
+  onLyricsPointerOut: (cb) => ipcRenderer.on('lyrics:pointer-out', () => cb()),
+  onLyricsRescue: (cb) => ipcRenderer.on('lyrics:rescue', (_e, open) => cb(open)),
+  onLyricsRescueResult: (cb) => ipcRenderer.on('lyrics:rescue-result', (_e, r) => cb(r)),
+  lyricsRescueAction: (act) => ipcRenderer.send('lyrics:rescue-action', act),
+  lyricsRescueClose: () => ipcRenderer.send('lyrics:rescue-close'),
+  lyricsRescueToggle: () => ipcRenderer.send('lyrics:rescue-toggle'),
+  // 救命面板：查询前台进程 / 强制结束（三级升级在主线进程内完成）
+  foregroundInfo: () => ipcRenderer.invoke('lyrics:foreground-info'),
+  killForeground: (payload) => ipcRenderer.invoke('lyrics:kill-foreground', payload),
   // 关闭行为被弹窗「记住」改写时同步设置开关
   onTrayOnCloseState: (cb) => ipcRenderer.on('tray-on-close-state', (_e, v) => cb(v)),
   // 自定义关闭弹窗（替代原生 dialog.showMessageBox）

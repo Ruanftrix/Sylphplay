@@ -43,3 +43,7 @@ mobile/ios/Flutter/flutter_export_environment.sh
 
 # ---- 介绍页（独立仓库 RuanMingze/syi 克隆于此，不进主仓库）----
 .intro/
+
+# ---- 本地 AI 工作目录 / 宣传物料（不属于源码）----
+.workbuddy/
+generated-videos/

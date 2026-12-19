@@ -29,18 +29,17 @@
       <button class="icon-btn" id="btn-theme" title="切换深浅主题"><i id="theme-ico" class="fa-solid fa-moon"></i></button>
       <button class="icon-btn" id="btn-align" title="强制对齐" hidden><i class="fa-solid fa-wand-magic-sparkles"></i></button>
       <button class="icon-btn" id="btn-settings" title="设置"><i class="fa-solid fa-gear"></i></button>
-      </div>  <!-- 自定义标题栏窗口控制：最小化 / 最大化·还原 / 关闭 -->
-      <div class="win-controls">
-        <button class="wc-btn" id="wc-min" title="最小化" aria-label="最小化">
-          <svg viewBox="0 0 16 16"><line x1="3" y1="8" x2="13" y2="8" /></svg>
-        </button>
-        <button class="wc-btn" id="wc-max" title="最大化" aria-label="最大化">
-          <svg id="wc-max-svg" viewBox="0 0 16 16"><rect class="hollow" x="3" y="3" width="10" height="10" rx="1.5" /></svg>
-        </button>
-        <button class="wc-btn wc-close" id="wc-close" title="关闭" aria-label="关闭">
-          <svg viewBox="0 0 16 16"><line x1="4" y1="4" x2="12" y2="12" /><line x1="12" y1="4" x2="4" y2="12" /></svg>
-        </button>
-      </div>
+    </div>
+    <div class="win-controls">
+      <button class="wc-btn" id="wc-min" title="最小化" aria-label="最小化">
+        <svg viewBox="0 0 16 16"><line x1="3" y1="8" x2="13" y2="8" /></svg>
+      </button>
+      <button class="wc-btn" id="wc-max" title="最大化" aria-label="最大化">
+        <svg id="wc-max-svg" viewBox="0 0 16 16"><rect class="hollow" x="3" y="3" width="10" height="10" rx="1.5" /></svg>
+      </button>
+      <button class="wc-btn wc-close" id="wc-close" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 16 16"><line x1="4" y1="4" x2="12" y2="12" /><line x1="12" y1="4" x2="4" y2="12" /></svg>
+      </button>
     </div>
   </header>
 
@@ -166,9 +165,15 @@
   <!-- ===== 队列面板 ===== -->
   <aside id="queue-panel" class="panel">
     <div class="panel-head">
-      <span>播放队列</span>
+      <span class="panel-title-wrap">
+        <span>播放队列</span>
+        <select id="sub-selector" class="sub-selector" hidden>
+          <option value="">主列表</option>
+        </select>
+      </span>
       <span class="q-count" id="q-count">0</span>
       <div class="panel-head-actions">
+        <button class="icon-btn sm" id="sub-manage" title="子播放列表管理" hidden><i class="fa-solid fa-layer-group"></i></button>
         <div class="seg q-view-seg">
           <button class="seg-bar" id="q-view-list" title="列表视图"><i class="fa-solid fa-list"></i></button>
           <button class="seg-bar" id="q-view-grid" title="缩略图网格"><i class="fa-solid fa-table-cells"></i></button>
@@ -227,8 +232,8 @@
   <!-- 拖放遮罩提示 -->
   <!-- 自定义关闭弹窗（替代原生 dialog.showMessageBox，不走 Tauri 那套） -->
 <div id="close-mask" class="modal-mask">
-  <div class="modal">
-    <div class="modal-head">关闭窗口</div>
+  <div class="modal close-modal">
+    <div class="modal-head"><i class="fa-solid fa-circle-pause" style="color: var(--accent); font-size: 18px;"></i> 关闭窗口</div>
     <div class="modal-body" style="padding: 14px 18px;">
       <p style="margin: 0; font-size: 14px; line-height: 1.6; color: var(--text);">关闭窗口时要怎么做？</p>
       <p style="margin: 8px 0 0; font-size: 12.5px; line-height: 1.6; color: var(--text-dim);">最小化到托盘：窗口隐藏，音乐继续播放。<br>直接退出：结束播放并退出 Sylphplay。</p>
@@ -238,8 +243,8 @@
       </label>
     </div>
     <div class="modal-foot" style="justify-content: flex-end; gap: 8px;">
-      <button class="btn" id="close-tray">最小化到托盘</button>
-      <button class="btn btn-primary" id="close-quit">直接退出</button>
+      <button class="btn btn-primary" id="close-tray"><i class="fa-solid fa-circle-pause"></i> 最小化到托盘</button>
+      <button class="btn btn-danger" id="close-quit"><i class="fa-solid fa-right-from-bracket"></i> 直接退出</button>
     </div>
   </div>
 </div>

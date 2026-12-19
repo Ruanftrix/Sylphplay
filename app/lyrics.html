@@ -15,7 +15,11 @@
       -webkit-app-region: no-drag; cursor: move; touch-action: none;
       /* 默认透明，悬停时显示边框提示可交互 */
       border: 1px solid transparent; border-radius: 12px; transition: border-color .15s ease, background-color .15s ease; }
-    #wrap:hover { border-color: rgba(255, 255, 255, 0.35); background: rgba(0, 0, 0, 0.12); }
+    /* 悬停态只认 JS 的 .is-hovering，不用 CSS :hover：
+       窗口不可聚焦时 Chromium 有时收不到离开事件，:hover 会永久卡住，
+       表现为“鼠标移出去了，边框和按钮还挂着不消失”。
+       主进程每 400ms 兜底清除一次（lyrics:pointer-out），见脚本末尾。 */
+    #wrap.is-hovering { border-color: rgba(255, 255, 255, 0.35); background: rgba(0, 0, 0, 0.12); }
     /* 整行可拖动窗口 */
     #lyric {
       font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
@@ -23,8 +27,9 @@
       text-shadow: 0 1px 8px rgba(0, 0, 0, 0.55);
       white-space: nowrap; letter-spacing: 0.3px;
       padding: 6px 16px; border-radius: 10px;
-      /* 非拖拽：让鼠标落在字上也能触发父级 hover 与按钮交互 */
-      -webkit-app-region: no-drag; cursor: default;
+      /* 非拖拽区（不用系统 drag，否则会拦截 hover/点击）：
+         整条歌词都参与 JS 拖动，光标也统一成 move，避免只有边缘才显示可拖动 */
+      -webkit-app-region: no-drag; cursor: move;
       max-width: 92vw; overflow: hidden; text-overflow: ellipsis;
     }
     /* 悬停弹出的控制条 */
@@ -60,6 +65,138 @@
     .sep { width: 1px; height: 14px; background: rgba(255,255,255,.25); margin: 0 2px; }
     #sizev { color: #fff; font-size: 11px; min-width: 24px; text-align: center; -webkit-user-select: none; }
     #ctl .tb { font-size: 14px; padding: 3px 7px; }
+    /* 工具栏里的急救入口：热键被占用时的备用通道，用主题橙强调 */
+    #bar .rescue-entry { color: #ff9a3d; }
+    #bar .rescue-entry:hover { background: rgba(255, 122, 0, 0.22); color: #ffc07a; }
+    /* —— 竖排模式 —— */
+    body.vertical #wrap { flex-direction: column; }
+    body.vertical #lyric {
+      writing-mode: vertical-rl;       /* 从右往左竖排（中文传统） */
+      text-orientation: mixed;
+      white-space: normal;
+      letter-spacing: 1px;
+      max-width: 80vw;
+      padding: 16px 8px;
+    }
+    body.vertical #bar {
+      top: 50%; right: 4px; transform: translateY(-50%);
+      flex-direction: column; gap: 3px;
+      padding: 6px 4px;
+    }
+    body.vertical #bar .sep { width: 14px; height: 1px; margin: 2px 0; }
+    body.vertical #ctl {
+      bottom: auto; left: 50%; top: 4px; transform: translateX(-50%);
+    }
+
+    /* —— 静默指示：检测到需要独占鼠标的程序（QEMU / 虚拟机 / 远程桌面）时点亮 —— */
+    #silent-dot {
+      position: absolute; top: 5px; right: 7px; width: 6px; height: 6px; border-radius: 50%;
+      background: #ffd75a; box-shadow: 0 0 7px rgba(255, 215, 90, 0.95);
+      display: none; z-index: 6; pointer-events: none;
+    }
+    body.capture-mode #silent-dot { display: block; }
+
+    /* —— 救命面板：Ctrl+Alt+Shift+L 唤出（亦可点工具栏急救按钮），两个保命按钮 —— */
+    #rescue {
+      position: absolute; inset: 0; z-index: 10;
+      display: none; flex-direction: column; gap: 5px;
+      padding: 6px 8px; box-sizing: border-box;
+      background: rgba(18, 13, 9, 0.9);
+      border: 1px solid rgba(255, 122, 0, 0.45);
+      border-radius: 12px;
+      -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+      -webkit-app-region: no-drag;
+    }
+    body.rescue-open #rescue { display: flex; }
+    /* 面板展开时让出全部位置，避免与歌词/控制条重叠 */
+    body.rescue-open #lyric,
+    body.rescue-open #bar,
+    body.rescue-open #ctl { display: none; }
+    body.rescue-open #wrap { border-color: rgba(255, 122, 0, 0.55); background: rgba(0, 0, 0, 0.25); }
+
+    .rs-head {
+      display: flex; align-items: center; justify-content: space-between;
+      color: rgba(255, 255, 255, 0.72); font-size: 11px; font-weight: 700; letter-spacing: 0.6px;
+      flex: 0 0 auto;
+    }
+    .rs-title { display: flex; align-items: center; gap: 5px; }
+    .rs-title i { color: #ff9a3d; font-size: 11px; }
+    .rs-x {
+      border: none; background: transparent; color: rgba(255, 255, 255, 0.5);
+      cursor: pointer; font-size: 12px; line-height: 1; padding: 2px 5px; border-radius: 5px;
+    }
+    .rs-x:hover { color: #ff7a7a; background: rgba(255, 255, 255, 0.1); }
+    .rs-row { display: flex; gap: 8px; flex: 1 1 auto; min-height: 0; }
+    .rbtn {
+      flex: 1 1 0; min-width: 0;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+      border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 9px; cursor: pointer;
+      background: linear-gradient(180deg, rgba(255, 122, 0, 0.2), rgba(255, 122, 0, 0.05));
+      color: #fff; font-family: inherit; padding: 6px 8px;
+      transition: background .15s ease, border-color .15s ease, transform .12s ease;
+    }
+    .rbtn:hover {
+      background: linear-gradient(180deg, rgba(255, 122, 0, 0.42), rgba(255, 122, 0, 0.16));
+      border-color: rgba(255, 122, 0, 0.7); transform: translateY(-1px);
+    }
+    .rbtn:active { transform: translateY(0); }
+    .rbtn i { font-size: 15px; color: #ff9a3d; }
+    .rbtn-t { font-size: 12.5px; font-weight: 700; white-space: nowrap; }
+    .rbtn-s { font-size: 10px; color: rgba(255, 255, 255, 0.6); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+    /* 危险操作：红色系，与“打开任务管理器/唤回主程序”明确区分 */
+    .rbtn-danger {
+      background: linear-gradient(180deg, rgba(214, 69, 65, 0.3), rgba(214, 69, 65, 0.08));
+      border-color: rgba(214, 69, 65, 0.42);
+    }
+    .rbtn-danger:hover {
+      background: linear-gradient(180deg, rgba(214, 69, 65, 0.55), rgba(214, 69, 65, 0.2));
+      border-color: rgba(224, 85, 77, 0.9);
+    }
+    .rbtn-danger i { color: #ff8a80; }
+    /* hidden 优先级：.rs-row / .rs-stage 自带 display，必须显式闭合 */
+    .rs-row[hidden], .rs-stage[hidden] { display: none !important; }
+    .rs-stage {
+      display: flex; flex-direction: column; gap: 4px;
+      flex: 1 1 auto; min-height: 0; justify-content: center;
+    }
+    .rs-target { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+    .rs-target-name { font-size: 13px; font-weight: 800; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .rs-target-meta { font-size: 10.5px; color: rgba(255, 255, 255, 0.6); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .rs-target-path { font-size: 10px; color: rgba(255, 255, 255, 0.45); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .rs-warn { font-size: 11.5px; line-height: 1.5; color: #ffb4ae; }
+    .rs-warn i { color: #ff8a80; margin-right: 4px; }
+    .rs-warn b { color: #fff; }
+    .rs-stage-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 2px; }
+    .rbtn-sm {
+      border-radius: 7px; padding: 4px 12px; font-size: 11.5px; font-weight: 700;
+      font-family: inherit; cursor: pointer; border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(255, 255, 255, 0.08); color: #fff; transition: all .15s ease;
+    }
+    .rbtn-sm:hover { background: rgba(255, 255, 255, 0.16); }
+    .rbtn-sm.ghost { background: transparent; color: rgba(255, 255, 255, 0.72); }
+    .rbtn-sm.ghost:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+    .rbtn-sm.danger { border-color: rgba(255, 122, 0, 0.55); color: #ffc07a; background: rgba(255, 122, 0, 0.14); }
+    .rbtn-sm.danger:hover { background: rgba(255, 122, 0, 0.28); }
+    .rbtn-sm.danger-solid { background: #d64541; border-color: #d64541; color: #fff; }
+    .rbtn-sm.danger-solid:hover { background: #e0554d; border-color: #e0554d; }
+    /* 窗口被拖窄时按钮改竖排，避免文字挤成竖条 */
+    @media (max-width: 430px) {
+      .rs-row { flex-direction: column; }
+      .rbtn { flex-direction: row; gap: 8px; justify-content: flex-start; }
+      .rbtn-s { display: none; }
+    }
+
+    /* —— 窗口内轻提示（替代原生弹窗） —— */
+    #lt-toast {
+      position: absolute; top: 4px; left: 50%; transform: translateX(-50%) translateY(-4px);
+      z-index: 20; max-width: 92%;
+      background: rgba(0, 0, 0, 0.88); color: #fff; font-size: 12px;
+      padding: 5px 12px; border-radius: 8px; border: 1px solid rgba(255, 122, 0, 0.5);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      opacity: 0; pointer-events: none; transition: opacity .18s ease, transform .18s ease;
+    }
+    #lt-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
   </style>
 </head>
 <body>
@@ -77,6 +214,8 @@
       <button class="sw" data-c="#5aa8ff" title="蓝色" style="background:#5aa8ff"></button>
       <button class="sw" data-c="#ffd75a" title="黄色" style="background:#ffd75a"></button>
       <span class="sep"></span>
+      <button class="tb rescue-entry" id="rs-open" title="救命面板"><i class="fa-solid fa-kit-medical"></i></button>
+      <span class="sep"></span>
       <button class="tb" id="wminus" title="变窄">‹</button>
       <span id="wv">920</span>
       <button class="tb" id="wplus" title="变宽">›</button>
@@ -90,6 +229,51 @@
       <button class="tb" id="pp" title="播放 / 暂停"><i class="fa-solid fa-play"></i></button>
       <button class="tb" id="nx" title="下一项"><i class="fa-solid fa-forward-step"></i></button>
     </div>
+    <div id="rescue" aria-hidden="true">
+      <div class="rs-head">
+        <span class="rs-title"><i class="fa-solid fa-kit-medical"></i> 救命面板</span>
+        <button class="rs-x" id="rs-close" title="收起面板">✕</button>
+      </div>
+      <div class="rs-row" id="rs-actions">
+        <button class="rbtn" id="rs-taskmgr" title="置顶打开任务管理器">
+          <i class="fa-solid fa-list-check"></i>
+          <span class="rbtn-t">任务管理器</span>
+          <span class="rbtn-s">置顶打开，结束卡死的进程</span>
+        </button>
+        <button class="rbtn" id="rs-main" title="唤回 Sylphplay 主窗口">
+          <i class="fa-solid fa-window-restore"></i>
+          <span class="rbtn-t">主程序</span>
+          <span class="rbtn-s">唤回 Sylphplay 主窗口</span>
+        </button>
+        <button class="rbtn rbtn-danger" id="rs-kill" title="强制结束当前前台窗口的进程">
+          <i class="fa-solid fa-skull-crossbones"></i>
+          <span class="rbtn-t">强制结束</span>
+          <span class="rbtn-s">干掉前台的失控窗口</span>
+        </button>
+      </div>
+      <!-- 第一道确认：先让用户看清目标进程是谁 -->
+      <div class="rs-stage" id="rs-stage1" hidden>
+        <div class="rs-target">
+          <span class="rs-target-name" id="rs-t-name">—</span>
+          <span class="rs-target-meta" id="rs-t-meta"></span>
+        </div>
+        <div class="rs-target-path" id="rs-t-path"></div>
+        <div class="rs-stage-actions">
+          <button class="rbtn-sm ghost" id="rs-s1-cancel">取消</button>
+          <button class="rbtn-sm danger" id="rs-s1-next">下一步</button>
+        </div>
+      </div>
+      <!-- 第二道确认：明确告知不可撤销 -->
+      <div class="rs-stage" id="rs-stage2" hidden>
+        <div class="rs-warn"><i class="fa-solid fa-triangle-exclamation"></i> 将强制结束 <b id="rs-t-name2">—</b>，未保存的数据会丢失，且无法撤销。</div>
+        <div class="rs-stage-actions">
+          <button class="rbtn-sm ghost" id="rs-s2-back">返回</button>
+          <button class="rbtn-sm danger-solid" id="rs-s2-kill">确认结束</button>
+        </div>
+      </div>
+    </div>
+    <div id="silent-dot" title="检测到需要独占鼠标输入的程序，歌词栏已静默穿透"></div>
+    <div id="lt-toast"></div>
   </div>
 
   <script>
@@ -211,7 +395,14 @@
     }
     if (bridge.onLyricsFill) bridge.onLyricsFill(onFill)
     if (bridge.onLyricsStyle) bridge.onLyricsStyle((s) => {
-      if (s) { st = { size: s.size || 30, color: s.color || '#ffffff', width: s.width || 920 }; apply(); wv.textContent = s.width || 920 }
+      if (s) {
+        st = { size: s.size || 30, color: s.color || '#ffffff', width: s.width || 920, vertical: !!s.vertical }
+        apply(); wv.textContent = s.width || 920
+        // 竖排切换：改 body 类 + 通知主进程调窗口尺寸
+        document.body.classList.toggle('vertical', !!s.vertical)
+        if (s.vertical && bridge.lyricsSetVertical) bridge.lyricsSetVertical(true)
+        else if (!s.vertical && bridge.lyricsSetVertical) bridge.lyricsSetVertical(false)
+      }
     })
 
     document.getElementById('inc').onclick = () => { st.size = Math.min(96, st.size + 2); apply(); emit() }
@@ -227,19 +418,17 @@
     // 水平居中（x 方向）
     document.getElementById('center').onclick = () => { if (bridge.lyricsCenter) bridge.lyricsCenter() }
 
-    // --- 悬停控制条：JS 驱动，120ms 离开缓冲，避免 click 丢失 ---
+    // --- 悬停控制条：原生 hover + 120ms 离开缓冲（刚点完按钮就移开也不会丢 click） ---
     let hideTimer = null
     wrap.addEventListener('pointerenter', () => {
       if (hideTimer) { clearTimeout(hideTimer); hideTimer = null }
       wrap.classList.add('is-hovering')
     })
     wrap.addEventListener('pointerleave', () => {
-      // 给 click / pointerup 留 120ms 宽限：刚点了按钮就算马上移开，事件不会丢
       hideTimer = setTimeout(() => { wrap.classList.remove('is-hovering'); hideTimer = null }, 120)
     })
-    // 鼠标按在按钮上时，按钮元素仍在 DOM 里（只是 opacity 变 0，pointer-events 变 none）。
-    // 但 pointerdown 目标仍然存在，且 button click 会在 pointerleave 之前触发。
-    // 双重保险：按钮按下那一刻立即 cancel 定时器并保持 hovering
+    // 按在按钮上时按钮只是 opacity 变 0（pointer-events 变 none），元素仍在 DOM 里，
+    // 因此 pointerdown / click 会先于离开缓冲触发；这里再保一次，避免点击瞬间控制条收起
     document.querySelectorAll('#bar, #ctl').forEach(bar => {
       bar.addEventListener('pointerdown', () => {
         if (hideTimer) { clearTimeout(hideTimer); hideTimer = null }
@@ -261,10 +450,10 @@
       pp.innerHTML = p ? '<i class="fa-solid fa-pause"></i>' : '<i class="fa-solid fa-play"></i>'
     })
 
-    // --- JS 拖动窗口（任意位置按住拖动，避开工具栏按钮） ---
+    // --- JS 拖动窗口（任意位置按住拖动，避开工具栏 / 控制条 / 救命面板） ---
     let drag = null
     wrap.addEventListener('pointerdown', (e) => {
-      if (e.target.closest('#bar, #ctl')) return            // 工具栏/控制条内的按钮不触发拖动
+      if (e.target.closest('#bar, #ctl, #rescue')) return    // 工具栏/控制条/面板内的按钮不触发拖动
       drag = { sx: e.screenX, sy: e.screenY, wx: null, wy: null }
       bridge.lyricsPos().then((p) => { if (drag) { drag.wx = p.x; drag.wy = p.y } })
       try { wrap.setPointerCapture(e.pointerId) } catch (_) {}
@@ -277,6 +466,189 @@
     const endDrag = () => { drag = null }
     wrap.addEventListener('pointerup', endDrag)
     wrap.addEventListener('pointercancel', endDrag)
+
+    /* ============================================================
+       输入护栏 / 救命面板
+       ------------------------------------------------------------
+       歌词窗口平时就是一个「不可聚焦的普通窗口」：
+       - 不可聚焦 → 永不失焦任何前台程序，QEMU 的鼠标 grab 不会被释放；
+       - 因此 hover 状态直接交给 Chromium 原生处理（pointerenter / pointerleave），
+         不需要主进程用光标坐标轮询来判定，也就没有坐标偏差造成的抖动。
+       只有主进程检测到独占输入程序时，整窗才切换为鼠标穿透，
+       此时本窗口收不到 pointerleave，需要主进程推送来清理残留的悬停态。
+       ============================================================ */
+    const rescueEl = document.getElementById('rescue')
+    const toastEl = document.getElementById('lt-toast')
+
+    function ltToast(msg) {
+      if (!toastEl) return
+      toastEl.textContent = msg
+      toastEl.classList.add('show')
+      clearTimeout(ltToast._t)
+      ltToast._t = setTimeout(() => toastEl.classList.remove('show'), 2200)
+    }
+
+    function clearHoverState() {
+      if (hideTimer) { clearTimeout(hideTimer); hideTimer = null }
+      wrap.classList.remove('is-hovering')
+      wrap.classList.remove('is-captured')
+    }
+    // 主进程兜底：光标明确离开窗口（外扩 24px 容差）时清一次悬停态。
+    // 用于兜住 Chromium 没派发 pointerleave 的情况。
+    if (bridge.onLyricsPointerOut) bridge.onLyricsPointerOut(clearHoverState)
+
+    // 前台程序探测结果：命中时整窗已穿透，清掉残留悬停态并点亮静默指示
+    if (bridge.onLyricsCapture) {
+      bridge.onLyricsCapture((s) => {
+        const app = s && s.app ? s.app : ''
+        document.body.classList.toggle('capture-mode', !!app)
+        if (app) {
+          document.body.dataset.captureApp = app
+          clearHoverState()   // 穿透后收不到 pointerleave，必须主动清一次
+          wrap.title = '检测到「' + app + '」正在独占鼠标，歌词栏已静默'
+        } else {
+          delete document.body.dataset.captureApp
+          wrap.removeAttribute('title')
+        }
+        console.log('[lyrics-guard] renderer got capture:', app || '(none)', 'hotkeyOk=', !!(s && s.hotkeyOk))
+      })
+    }
+
+    // 救命面板开关（主进程全局热键 或 工具栏急救按钮 触发）
+    function setRescueOpen(open) {
+      const on = !!open
+      document.body.classList.toggle('rescue-open', on)
+      if (rescueEl) rescueEl.setAttribute('aria-hidden', on ? 'false' : 'true')
+    }
+
+    // —— 强制结束：两道确认 ——
+    // 第一道让用户看清目标进程是谁，第二道明确告知不可撤销，两次点击才真正执行。
+    const rsViews = {
+      actions: document.getElementById('rs-actions'),
+      stage1: document.getElementById('rs-stage1'),
+      stage2: document.getElementById('rs-stage2')
+    }
+    const killState = { target: null, busy: false }
+    function showRescueStage(stage) {
+      rsViews.actions.hidden = stage !== 'actions'
+      rsViews.stage1.hidden = stage !== 'stage1'
+      rsViews.stage2.hidden = stage !== 'stage2'
+    }
+    function displayName(name) {
+      const n = String(name || '')
+      return /\.exe$/i.test(n) ? n : n + '.exe'
+    }
+    if (bridge.onLyricsRescue) {
+      bridge.onLyricsRescue((open) => {
+        setRescueOpen(open)
+        // 每次打开/收起都回到初始阶段，避免残留上一次的目标信息
+        killState.target = null
+        showRescueStage('actions')
+      })
+    }
+
+    document.getElementById('rs-taskmgr').onclick = () => {
+      ltToast('正在打开任务管理器…')
+      if (bridge.lyricsRescueAction) bridge.lyricsRescueAction('taskmgr')
+    }
+    document.getElementById('rs-main').onclick = () => {
+      if (bridge.lyricsRescueAction) bridge.lyricsRescueAction('main')
+    }
+    document.getElementById('rs-kill').onclick = async () => {
+      if (!bridge.foregroundInfo || !bridge.killForeground) { ltToast('当前版本不支持该操作'); return }
+      ltToast('正在读取前台进程…')
+      const info = await bridge.foregroundInfo()
+      if (!info || !info.ok) {
+        let msg = '拿不到前台窗口信息'
+        if (info && info.reason === 'no-snapshot') {
+          msg = info.probeReady
+            ? '没捕捉到前台窗口（可能停在桌面），请切到目标窗口后再打开面板'
+            : '目标捕捉正在准备（首次启动约 10 秒），请稍后重试'
+        }
+        ltToast(msg)
+        return
+      }
+      if (info.denied) { ltToast(info.denyReason || '该进程受保护，已拒绝'); return }
+      killState.target = { pid: info.pid, name: info.name }
+      document.getElementById('rs-t-name').textContent = displayName(info.name)
+      document.getElementById('rs-t-meta').textContent = 'PID ' + info.pid + (info.title ? ' · ' + info.title : '')
+      const p = document.getElementById('rs-t-path')
+      p.textContent = info.path || '（路径不可读，通常说明权限不足）'
+      p.title = info.path || ''
+      document.getElementById('rs-t-name2').textContent = displayName(info.name)
+      showRescueStage('stage1')
+    }
+    document.getElementById('rs-s1-cancel').onclick = () => {
+      killState.target = null
+      showRescueStage('actions')
+    }
+    document.getElementById('rs-s1-next').onclick = () => showRescueStage('stage2')
+    document.getElementById('rs-s2-back').onclick = () => showRescueStage('stage1')
+    document.getElementById('rs-s2-kill').onclick = async () => {
+      if (killState.busy) return
+      const t = killState.target
+      if (!t) { showRescueStage('actions'); return }
+      const btn = document.getElementById('rs-s2-kill')
+      killState.busy = true
+      btn.disabled = true
+      btn.textContent = '正在结束…'
+      let r = null
+      try {
+        r = await bridge.killForeground({ pid: t.pid, name: t.name })
+      } catch (e) {
+        r = { ok: false, reason: 'error' }
+      }
+      killState.busy = false
+      btn.disabled = false
+      btn.textContent = '确认结束'
+      const reasons = {
+        'uac-canceled': '已取消管理员授权，进程未结束',
+        'protected': '结束失败：该进程受系统保护（需驱动级手段，本工具不做）',
+        'gone': '目标进程已经不存在了',
+        'denied': '该进程受保护，已拒绝',
+        'bad-target': '目标无效，请重新打开面板'
+      }
+      if (r && r.ok) {
+        ltToast('已结束 ' + displayName(t.name))
+        killState.target = null
+        showRescueStage('actions')
+        // 目标已消失，收面板把控制权还给用户
+        if (bridge.lyricsRescueClose) setTimeout(() => bridge.lyricsRescueClose(), 600)
+      } else {
+        ltToast(reasons[(r && r.reason) || ''] || '结束失败，可改用任务管理器')
+        killState.target = null
+        showRescueStage('actions')
+      }
+    }
+    document.getElementById('rs-close').onclick = () => {
+      if (bridge.lyricsRescueClose) bridge.lyricsRescueClose()
+    }
+    // 工具栏急救入口：不依赖全局热键，热键被系统或其他软件占用时仍能打开面板
+    document.getElementById('rs-open').onclick = () => {
+      if (bridge.lyricsRescueToggle) bridge.lyricsRescueToggle()
+    }
+    // 点面板空白处收起
+    rescueEl.addEventListener('pointerdown', (e) => {
+      if (e.target === rescueEl) { if (bridge.lyricsRescueClose) bridge.lyricsRescueClose() }
+    })
+
+    // 把 Electron 的加速键写法转成人看的键名
+    function prettyAccel(a) {
+      return String(a || '').replace(/CommandOrControl|CmdOrCtrl/g, 'Ctrl').replace(/\+/g, '+')
+    }
+    if (bridge.onLyricsRescueResult) {
+      bridge.onLyricsRescueResult((r) => {
+        if (!r) return
+        if (r.type === 'hotkey') {
+          // 静默更新工具提示，不打扰用户；注册失败时明确告知可点按钮
+          const btn = document.getElementById('rs-open')
+          if (btn) btn.title = r.ok ? ('救命面板（' + prettyAccel(r.accel) + '）') : '救命面板（快捷键被占用，点此打开）'
+          return
+        }
+        if (r.type === 'taskmgr') ltToast(r.ok ? '任务管理器已置顶打开' : '任务管理器已打开（置顶失败，请手动置顶）')
+        else if (r.type === 'main') ltToast('已唤回主程序')
+      })
+    }
   </script>
 </body>
 </html>

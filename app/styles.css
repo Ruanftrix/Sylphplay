@@ -1,5 +1,5 @@
 /* ============ Sylphplay 主题变量 ============ */
-:root { --nat-red: #e2231a; --nat-gold: #ffd700; }
+:root { --nat-red: #e2231a; --nat-gold: #ffd700; --topbar-h: 45px; }
 :root[data-theme="dark"] {
   --bg: #17120c;
   --bg-elev: #221911;
@@ -58,19 +58,26 @@ button { font-family: inherit; cursor: pointer; }
 
 /* ============ 顶栏 ============ */
 #topbar {
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 8px 14px; gap: 12px;
+  /* 高度统一由 :root 的 --topbar-h 决定：侧栏 .panel 的 top 也引用同一个变量，
+     改一处两边同步，不会出现顶栏与面板错位 */
+  height: var(--topbar-h);
+  box-sizing: border-box;
+  display: grid; grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  padding: 0 14px;
   background: var(--bg-elev);
   border-bottom: 1px solid var(--border);
-  flex: 0 0 auto;
   -webkit-app-region: drag;
   transition: transform .3s ease, opacity .3s ease;
-  z-index: 30;
+  z-index: 50;
 }
+#topbar .brand { justify-self: start; }
+#topbar .topbar-actions { justify-self: center; }
+#topbar .win-controls { justify-self: end; margin-left: 0; }
 #topbar .icon-btn, #topbar .seg, #topbar .seg-bar { -webkit-app-region: no-drag; }
-.brand { display: flex; align-items: center; gap: 10px; -webkit-app-region: no-drag; }
-.brand-logo { width: 28px; height: 28px; }
-.brand-name { font-weight: 800; font-size: 17px; letter-spacing: .5px;
+.brand { display: flex; align-items: center; gap: 9px; -webkit-app-region: no-drag; }
+.brand-logo { width: 24px; height: 24px; }
+.brand-name { font-weight: 800; font-size: 16px; letter-spacing: .5px;
   background: linear-gradient(90deg, var(--accent-2), var(--accent));
   -webkit-background-clip: text; background-clip: text; color: transparent; }
 
@@ -90,7 +97,7 @@ button { font-family: inherit; cursor: pointer; }
 /* 自定义标题栏窗口控制按钮（SVG 无文字） */
 .win-controls { display: flex; gap: 2px; margin-left: 8px; -webkit-app-region: no-drag; }
 .wc-btn {
-  width: 42px; height: 34px; display: flex; align-items: center; justify-content: center;
+  width: 40px; height: 30px; display: flex; align-items: center; justify-content: center;
   border: none; background: transparent; color: var(--text-dim); border-radius: 6px; transition: all .15s;
 }
 .wc-btn svg { width: 13px; height: 13px; display: block; }
@@ -103,18 +110,18 @@ button { font-family: inherit; cursor: pointer; }
 .seg { display: flex; background: var(--surface); border: 1px solid var(--border); border-radius: 9px; padding: 3px; gap: 2px; }
 .seg-bar {
   border: none; background: transparent; color: var(--text-dim);
-  padding: 5px 12px; border-radius: 7px; font-size: 12.5px; transition: all .2s;
+  padding: 4px 11px; border-radius: 7px; font-size: 12px; transition: all .2s;
 }
 .seg-bar:hover { color: var(--text); }
 .seg-bar.active { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
 
 .icon-btn {
   background: var(--surface); border: 1px solid var(--border); color: var(--text);
-  width: 36px; height: 36px; border-radius: 9px; font-size: 16px; transition: all .2s;
+  width: 34px; height: 34px; border-radius: 9px; font-size: 15px; transition: all .2s;
   display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
 }
 /* 顶栏「强制对齐」按钮：DLC 未就绪时隐藏（.icon-btn 的 display 会盖掉 hidden，需显式闭合） */
-#btn-align[hidden] { display: none; }
+#btn-align[hidden], .icon-btn[hidden], select[hidden] { display: none !important; }
 .icon-btn i { line-height: 1; pointer-events: none; }
 .icon-btn:hover { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .icon-btn.sm { width: 28px; height: 28px; font-size: 13px; }
@@ -329,8 +336,9 @@ button { font-family: inherit; cursor: pointer; }
 
 /* ============ 队列面板 ============ */
 :root { --queue-w: 320px; }
+body.adv-queue { --queue-w: 400px; }
 .panel {
-  position: fixed; top: 0; right: 0; bottom: 0; width: var(--queue-w); z-index: 40;
+  position: fixed; top: var(--topbar-h); right: 0; bottom: 0; width: var(--queue-w); z-index: 40;
   background: var(--bg-panel); border-left: 1px solid var(--border);
   transform: translateX(100%); transition: transform .28s cubic-bezier(.4,0,.2,1);
   display: flex; flex-direction: column;
@@ -338,7 +346,6 @@ button { font-family: inherit; cursor: pointer; }
 .panel.open { transform: translateX(0); }
 /* 队列打开时，主舞台整体左移让出空间，避免被覆盖 */
 body.with-queue #stage-wrap,
-body.with-queue #topbar,
 body.with-queue #controlbar {
   margin-right: var(--queue-w);
   transition: margin-right .28s cubic-bezier(.4,0,.2,1);
@@ -373,6 +380,19 @@ body.is-fs.fs-bottom-show #controlbar {
   font-weight: 700; border-bottom: 1px solid var(--border); }
 .q-count { background: var(--accent); color: var(--accent-ink); font-size: 11px; padding: 1px 8px; border-radius: 20px; }
 .panel-head-actions { margin-left: auto; display: flex; gap: 4px; }
+.panel-title-wrap { display: inline-flex; align-items: center; gap: 10px; }
+.sub-selector {
+  background: var(--surface); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 3px 8px; font-size: 12px; cursor: pointer;
+}
+.sub-list { display: flex; flex-direction: column; gap: 6px; }
+.sub-row {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+  background: var(--surface); border-radius: 8px; border: 1px solid var(--border);
+}
+.sub-name { font-weight: 600; flex: 1; }
+.sub-count { color: var(--text-dim); font-size: 12px; }
+.sub-actions { display: flex; gap: 4px; }
 .q-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px; list-style: none; }
 /* 自定义滚动条：让队列在条目太多时可滑动，而非被压缩裁切 */
 .q-list::-webkit-scrollbar { width: 8px; }
@@ -397,7 +417,7 @@ body.is-fs.fs-bottom-show #controlbar {
 .q-empty { color: var(--text-faint); text-align: center; padding: 30px 0; font-size: 13px; }
 
 /* ============ 队列搜索与类型筛选 ============ */
-.q-tools { display: flex; flex-direction: column; gap: 6px; padding: 0 12px 8px; }
+.q-tools { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px 8px; }
 .q-search { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 8px;
   background: var(--surface); border: 1px solid var(--border); border-radius: 9px; }
 .q-search > i { color: var(--text-faint); font-size: 12px; }
@@ -496,6 +516,27 @@ body.is-fs.fs-bottom-show #controlbar {
 .switch input:checked + .sw-slider { background: var(--accent); }
 .switch input:checked + .sw-slider::before { transform: translateX(20px); }
 .modal-foot { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-top: 1px solid var(--border); }
+
+/* ============ 通用自绘弹窗：文本输入 / 二次确认 ============ */
+/* 项目内所有需要「输入名称」「确认删除」的地方都走这两个弹窗，
+   不使用浏览器原生的 prompt / confirm / alert（无法定制样式，且与应用主题脱节）。 */
+.modal.dlg { width: min(430px, 92vw); }
+.dlg-label { font-size: 13px; color: var(--text-dim); margin-bottom: 8px; }
+.dlg-input {
+  width: 100%; box-sizing: border-box;
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--border); border-radius: 9px;
+  padding: 9px 12px; font-size: 14px; font-family: inherit;
+  outline: none; transition: border-color .15s ease, box-shadow .15s ease;
+}
+.dlg-input::placeholder { color: var(--text-faint); }
+.dlg-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(255, 122, 0, 0.18); }
+.dlg-input.invalid { border-color: #e0554d; box-shadow: 0 0 0 3px rgba(224, 85, 77, 0.16); }
+.dlg-error { min-height: 17px; margin-top: 6px; font-size: 11.5px; line-height: 1.4; color: #e0554d; }
+.dlg-msg { font-size: 13.5px; line-height: 1.7; color: var(--text-dim); }
+.dlg-msg b { color: var(--text); font-weight: 700; }
+.dlg-foot { justify-content: flex-end; gap: 8px; }
+.dlg-foot .btn { min-width: 88px; text-align: center; }
 .foot-note { font-size: 11.5px; color: var(--text-faint); }
 
 /* ============ 添加 URL 弹窗 ============ */
@@ -529,6 +570,8 @@ body.is-fs.fs-bottom-show #controlbar {
 .btn.sm { padding: 6px 12px; font-size: 12.5px; }
 .btn.sm i { margin-right: 6px; }
 .btn.danger { background: var(--danger-bg, #d64541); border-color: var(--danger-bg, #d64541); color: #fff; }
+.close-modal { border-top: 3px solid var(--accent); }
+.close-modal .modal-head { gap: 8px; align-items: center; }
 .btn[disabled] { opacity: .5; cursor: not-allowed; filter: none; }
 .dlc-box { min-width: 230px; }
 .dlc-control { display: flex; align-items: center; gap: 10px; }
