@@ -12,7 +12,10 @@ permissions:
 jobs:
   build:
     name: Build Linux packages
-    runs-on: ubuntu-latest
+    # 固定 22.04：ubuntu-latest（24.04）自带 rpm 6.0.1，而 electron-builder 内置的
+    # fpm 1.9.3 生成的 spec 只在 rpm 4.x/5.x 下可用，rpm 6 会直接 exit 1 且不报细节。
+    # 22.04 的 rpm 4.17 与本项目的 deb/rpm/AppImage 打包链完全兼容。
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
