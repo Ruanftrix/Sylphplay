@@ -360,39 +360,91 @@ const Lyrics = {
   activeIdx: -1,
   curPath: null,
 
-  // 解析常见 [mm:ss.xx] / [mm:ss:xx] LRC；也支持卡拉OK逐词（行内多个时间戳对文本切分）。
+  // 解析 LRC，支持三种逐字写法：
+  //  1) 方括号内联：[t]词[t]词（本项目既有的增强格式）
+  //  2) 标准卡拉OK尖括号：[t]<t>词<t>词（A2 扩展，很多播放器/字幕工具导出的就是这个）
+  //  3) 空格标记：<sylphlrc:space>，与字同构、自带时间戳，
+  //     用于表达「这里有一个空格」——引擎输出的 words 只含可见字符，空格必须显式标注才不会丢
   // 每行输出 { t, text, words? }：
   //  - 普通行：一个时间戳一行 text；多前置时间戳按原样每时间戳一行
   //  - 卡拉OK行：整行只出一行 text（干净拼接），并附 words=[{t,text}] 供逐词高亮
   parse(raw) {
     const out = []
     if (!raw) return out
-    const lines = String(raw).split(/\r?\n/)
-    const TS = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]([^[]*)/g
-    for (const line of lines) {
-      if (!/\[(\d{1,3}):(\d{1,2})(?:[.:]\d+)?\]/.test(line)) continue
+    const toSec = (m) => {
+      const min = +m[1], sec = +m[2], fracRaw = m[3]
+      const frac = fracRaw ? (+fracRaw) / Math.pow(10, String(fracRaw).length) : 0
+      return min * 60 + sec + frac
+    }
+    const TIME_INNER = /^(\d{1,3})[:：](\d{1,2})(?:[.:](\d{1,3}))?$/
+    // 逐字符扫描一行，返回 [{ t, text, kind }]
+    // kind: bracket(方括号时间) | angle(尖括号词时间) | space(空格标记) | text(无时间文本)
+    const scan = (line) => {
       const segs = []
-      for (const m of line.matchAll(TS)) {
-        const min = +m[1], sec = +m[2], frac = +m[3] || 0
-        let t = min * 60 + sec + (m[3] && frac > 0 ? frac / Math.pow(10, m[3].length) : 0)
-        segs.push({ t, text: m[4] })
+      let i = 0
+      const pushText = (ch) => {
+        if (!segs.length) segs.push({ t: null, kind: 'text', text: '' })
+        segs[segs.length - 1].text += ch
       }
-      if (!segs.length) continue
-      // 非空文本段：只统计真正带文字的段。行尾的「结束时间戳」（如 [t]文本[00:37.015]）后面是空文本，
-      // 属于空段，既不是歌词文字，也不能单独成行。
-      const nonEmpty = segs.filter(s => s.text.trim())
-      if (nonEmpty.length >= 2) {
-        // 卡拉OK行：行内多个内联时间戳（[t]词[t]词…），整行只出一行干净拼接的 text，
-        // 并附 words 供逐词高亮。
-        out.push({ t: segs[0].t, text: segs.map(s => s.text).join('').trim() || segs[0].text,
-          words: nonEmpty.map(s => ({ t: s.t, text: s.text })) })
-      } else if (nonEmpty.length === 1) {
+      while (i < line.length) {
+        const ch = line[i]
+        if (ch === '[' || ch === '<') {
+          const close = line.indexOf(ch === '[' ? ']' : '>', i + 1)
+          if (close > i) {
+            const inner = line.slice(i + 1, close).trim()
+            const lower = inner.toLowerCase()
+            if (ch === '<' && lower === 'sylphlrc:space') {
+              segs.push({ t: null, kind: 'space', text: ' ' })
+              i = close + 1
+              continue
+            }
+            const m = TIME_INNER.exec(inner)
+            if (m) {
+              segs.push({ t: toSec(m), kind: ch === '[' ? 'bracket' : 'angle', text: '' })
+              i = close + 1
+              continue
+            }
+          }
+        }
+        pushText(ch)
+        i++
+      }
+      // 空格标记继承前一个时间点：保证时间轴单调，逐字进度有据可依
+      let lastT = null
+      for (const s of segs) {
+        if (s.t != null) lastT = s.t
+        else if (s.kind === 'space' && lastT != null) s.t = lastT
+      }
+      return segs
+    }
+    for (const line of String(raw).split(/\r?\n/)) {
+      if (!line.trim()) continue
+      if (!/[\[<]/.test(line)) continue
+      const segs = scan(line)
+      // 只保留带时间点的段：行首无时间的说明文字不是歌词行
+      const timed = segs.filter(s => s.t != null)
+      if (!timed.length) continue
+      // 有效内容段：真正带文字的段 + 空格标记段
+      const content = timed.filter(s => s.kind === 'space' || (s.text && s.text.trim()))
+      if (content.length >= 2) {
+        // 卡拉OK行：整行只出一行干净拼接的 text，并附 words 供逐词高亮
+        out.push({
+          t: timed[0].t,
+          text: timed.map(s => s.text).join('').trim(),
+          words: content.map(s => ({ t: s.t, text: s.text }))
+        })
+      } else if (content.length === 1) {
         // 普通行：文本之前的时间戳都指向同一段文字（重复副歌 [t1][t2]副歌 → 各出一行），
         // 文本之后的结束时间戳直接忽略。若把空段也出行，会得到一条与下一句起始时间相同的空行，
         // 分组时把它当成同组首行，导致整句都不高亮。
-        const text = nonEmpty[0].text
-        const idx = segs.findIndex(s => s === nonEmpty[0])
-        for (let k = 0; k <= idx; k++) out.push({ t: segs[k].t, text })
+        const only = content[0]
+        const text = only.kind === 'space' ? ' ' : only.text
+        const idx = timed.indexOf(only)
+        for (let k = 0; k <= idx; k++) {
+          if (timed[k].kind === 'bracket' || timed[k].kind === 'angle') {
+            out.push({ t: timed[k].t, text })
+          }
+        }
       }
       // 全是空段（纯时间戳行）→ 忽略
     }
@@ -783,7 +835,11 @@ function applyLyricsVisibility() {
 async function importLyrics() {
   if (!window.sylph || !window.sylph.openLrc) return
   const res = await window.sylph.openLrc()
-  if (!res || res.content == null) return
+  if (!res) return
+  if (res.content == null) {
+    toast(res.error || '无法读取该歌词文件')
+    return
+  }
   Lyrics.set(res.content)
   toast('已导入歌词')
 }

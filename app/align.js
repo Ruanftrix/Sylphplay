@@ -179,3 +179,69 @@ async function doSave(mode) {
     if (st && !st.ready) setStatus('未找到对齐引擎，请先在设置里下载 DLC')
   } catch (e) {}
 })()
+
+/* ============================================================
+   工具：JSON 转逐字 LRC / 批量恢复空格
+   ============================================================ */
+let convertedLrc = ''
+let alignedPaths = []
+let origPaths = []
+
+$('#json-convert').addEventListener('click', async () => {
+  const raw = $('#json-input').value.trim()
+  if (!raw) { setStatus('请先粘贴 JSON'); return }
+  const r = await window.sylph.alignJsonToLrc(raw)
+  if (!r || !r.ok) {
+    convertedLrc = ''
+    $('#json-save').disabled = true
+    setStatus((r && r.message) || '转换失败')
+    return
+  }
+  convertedLrc = r.lrc
+  $('#result').textContent = r.lrc
+  $('#json-save').disabled = false
+  const spaceCount = (r.lrc.match(/<sylphlrc:space>/g) || []).length
+  const lineCount = r.lrc.split('\n').filter(l => l.trim()).length
+  setStatus('转换完成：' + lineCount + ' 行，' + spaceCount + ' 个空格标记')
+})
+
+$('#json-save').addEventListener('click', async () => {
+  if (!convertedLrc) return
+  const r = await window.sylph.alignSaveLrc({ content: convertedLrc, defaultName: 'lyrics.lrc' })
+  if (!r || r.canceled) return
+  setStatus(r.ok ? ('已保存到 ' + r.path) : ((r && r.message) || '保存失败'))
+})
+
+$('#pick-aligned').addEventListener('click', async () => {
+  const list = await window.sylph.alignPickLrc()
+  if (!Array.isArray(list) || !list.length) return
+  alignedPaths = list
+  setPath($('#path-aligned'), list.length === 1 ? list[0] : ('已选择 ' + list.length + ' 个文件'), '未选择对齐后的 LRC')
+  setStatus('已选择 ' + list.length + ' 个对齐后的 LRC')
+})
+
+$('#pick-orig').addEventListener('click', async () => {
+  const list = await window.sylph.alignPickLrc()
+  if (!Array.isArray(list) || !list.length) return
+  origPaths = list
+  setPath($('#path-orig'), list.length === 1 ? list[0] : ('已选择 ' + list.length + ' 个文件'), '未选择原 LRC')
+  setStatus('已选择 ' + list.length + ' 个原 LRC')
+})
+
+$('#restore-run').addEventListener('click', async () => {
+  if (!alignedPaths.length || !origPaths.length) {
+    setStatus('请先选择「对齐后的 LRC」与「原 LRC」')
+    return
+  }
+  setStatus('正在恢复空格…')
+  const r = await window.sylph.alignRestoreSpaces({ aligned: alignedPaths, orig: origPaths })
+  if (!r || !r.ok) {
+    setStatus((r && r.message) || '恢复失败')
+    return
+  }
+  const lines = r.results.map(x =>
+    (x.ok ? '✓ ' : '✗ ') + x.file + ' — ' + x.message + (x.enc ? '（编码 ' + x.enc + '）' : ''))
+  $('#result').textContent = lines.join('\n')
+  const okCount = r.results.filter(x => x.ok).length
+  setStatus('完成：' + okCount + '/' + r.results.length + ' 个文件已处理')
+})

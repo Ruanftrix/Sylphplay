@@ -94,5 +94,10 @@ contextBridge.exposeInMainWorld('sylph', {
   onAlignProgress: (cb) => ipcRenderer.on('align:progress', (_e, s) => cb(s)),
   onAlignTick: (cb) => ipcRenderer.on('align:tick', (_e, s) => cb(s)),
   onAlignLog: (cb) => ipcRenderer.on('align:log', (_e, s) => cb(s)),
-  onAlignFinish: (cb) => ipcRenderer.on('align:finish', (_e, s) => cb(s))
+  onAlignFinish: (cb) => ipcRenderer.on('align:finish', (_e, s) => cb(s)),
+  // 对齐工具：JSON 转逐字 LRC、另存、选择 LRC、批量恢复空格
+  alignJsonToLrc: (text) => ipcRenderer.invoke('align:json-to-lrc', text),
+  alignSaveLrc: (payload) => ipcRenderer.invoke('align:save-lrc', payload),
+  alignPickLrc: () => ipcRenderer.invoke('align:pick-lrc'),
+  alignRestoreSpaces: (payload) => ipcRenderer.invoke('align:restore-spaces', payload)
 })

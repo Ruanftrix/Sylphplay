@@ -81,6 +81,17 @@
     .save-dlg { padding: 16px; min-width: 340px; }
     .save-dlg p { font-size: 13px; margin-bottom: 12px; }
     .save-dlg .btn { display: block; width: 100%; margin-bottom: 8px; }
+
+    /* 工具区：JSON 转 LRC / 批量恢复空格 */
+    .ta {
+      width: 100%; height: 96px; resize: vertical; box-sizing: border-box;
+      background: var(--surface); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 8px; font-size: 12px; line-height: 1.5;
+      font-family: Consolas, "Cascadia Mono", monospace; outline: none; user-select: text;
+    }
+    .ta:focus { border-color: var(--accent); }
+    .tool-actions { display: flex; gap: 8px; align-items: center; }
+    .tool-hint { font-size: 11px; color: var(--text-faint); line-height: 1.55; }
   </style>
 </head>
 <body>
@@ -158,6 +169,35 @@
             <span>宽松</span><span>严格</span>
           </div>
         </div>
+      </div>
+
+      <div class="card">
+        <h3>工具 · JSON 转逐字 LRC</h3>
+        <div class="row" style="flex-direction: column; align-items: stretch; gap: 6px;">
+          <textarea class="ta" id="json-input" spellcheck="false"
+            placeholder='粘贴强制对齐输出的 JSON：{"lines":[{"text":"...","start":1.2,"words":[{"char":"字","start":1.2}]}]}'></textarea>
+          <div class="tool-actions">
+            <button class="btn sm" id="json-convert">转换并预览</button>
+            <button class="btn sm" id="json-save" disabled>另存为 .lrc</button>
+          </div>
+          <div class="tool-hint">结果会显示在右侧「结果」区。空格位置由 JSON 的 text 还原，写成 &lt;sylphlrc:space&gt;。</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>工具 · 批量恢复空格</h3>
+        <div class="row">
+          <span class="path" id="path-aligned">未选择对齐后的 LRC</span>
+          <button class="btn sm" id="pick-aligned">选择</button>
+        </div>
+        <div class="row">
+          <span class="path" id="path-orig">未选择原 LRC</span>
+          <button class="btn sm" id="pick-orig">选择</button>
+        </div>
+        <div class="row">
+          <button class="btn sm" id="restore-run">开始恢复</button>
+        </div>
+        <div class="tool-hint">按文件名配对（多选时需同名）；输出编码跟随原 LRC，GBK 原文件仍写回 GBK。</div>
       </div>
 
       <div class="card">

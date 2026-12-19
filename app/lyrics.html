@@ -43,7 +43,8 @@
       position: absolute; top: 4px; right: 8px; z-index: 2;
       background: rgba(0, 0, 0, 0.6); border: 1px solid rgba(255, 255, 255, 0.15);
       border-radius: 9px; padding: 3px 7px; -webkit-app-region: no-drag;
-      display: flex; opacity: 0; transition: opacity .16s ease; pointer-events: none;
+      display: flex; align-items: center; gap: 4px;
+      opacity: 0; transition: opacity .16s ease; pointer-events: none;
     }
     /* 悬停时中间底部出现的播放控制条 */
     #ctl {
@@ -62,7 +63,7 @@
     .sw { width: 15px; height: 15px; border-radius: 50%; border: 1px solid rgba(255,255,255,.35);
       cursor: pointer; padding: 0; }
     .sw:hover { transform: scale(1.15); }
-    .sep { width: 1px; height: 14px; background: rgba(255,255,255,.25); margin: 0 2px; }
+    .sep { width: 1px; height: 14px; background: rgba(255,255,255,.25); margin: 0; }
     #sizev { color: #fff; font-size: 11px; min-width: 24px; text-align: center; -webkit-user-select: none; }
     #ctl .tb { font-size: 14px; padding: 3px 7px; }
     /* 工具栏里的急救入口：热键被占用时的备用通道，用主题橙强调 */
@@ -83,7 +84,7 @@
       flex-direction: column; gap: 3px;
       padding: 6px 4px;
     }
-    body.vertical #bar .sep { width: 14px; height: 1px; margin: 2px 0; }
+    body.vertical #bar .sep { width: 14px; height: 1px; margin: 0; }
     body.vertical #ctl {
       bottom: auto; left: 50%; top: 4px; transform: translateX(-50%);
     }

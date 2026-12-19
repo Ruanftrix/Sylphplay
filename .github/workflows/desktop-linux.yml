@@ -65,7 +65,7 @@ jobs:
           FPM="$HOME/.cache/electron-builder/fpm/fpm-1.9.3-2.3.1-linux-x86_64/fpm"
           echo "=== retry fpm rpm with xz ==="
           "$FPM" -s dir --force -t rpm --rpm-os linux --rpm-compression xz \
-            --architecture amd64 --version 1.2.0 --name sylphplay \
+            --architecture amd64 --version "$(node -p "require('./package.json').version")" --name sylphplay \
             --rpm-summary "Sylphplay multimedia player" \
             --description "Sylphplay multimedia player" --license MIT \
             --package /tmp/diag.rpm dist/linux-unpacked=/opt/Sylphplay 2>&1 | tail -30

@@ -4,6 +4,8 @@ const { app, BrowserWindow, Menu, dialog, ipcMain, nativeImage, screen, powerSav
 const path = require('path')
 const fs = require('fs')
 const { spawn, execFile } = require('child_process')
+// 歌词恢复工具需要按原文件编码回写（GBK/GB18030 无法用 Buffer 直接编码）
+const iconv = require('iconv-lite')
 
 // GitHub / CDN 这类外部 HTTPS 站点在部分机器上会走系统根证书；
 // Electron 默认可能优先使用内置 CA bundle，导致校验失败。强制启用系统证书库后，
@@ -1122,24 +1124,41 @@ ipcMain.handle('open-lrc', async () => {
     title: 'Sylphplay — 选择歌词文件',
     properties: ['openFile'],
     filters: [
-      { name: '歌词文件', extensions: ['lrc', 'txt'] },
+      { name: '歌词文件（LRC / 对齐 JSON）', extensions: ['lrc', 'txt', 'json'] },
       { name: '所有文件', extensions: ['*'] }
     ]
   })
   if (r.canceled || !r.filePaths.length) return null
-  return { path: r.filePaths[0], content: readText(r.filePaths[0]) }
+  const p = r.filePaths[0]
+  const raw = readText(p)
+  if (raw == null) return { path: p, content: null }
+  // 强制对齐引擎输出的 JSON 直接当歌词用：在主进程转成逐字 LRC，渲染层无需感知格式
+  if (/\.json$/i.test(p) || /^\s*\{/.test(raw)) {
+    const lrc = jsonLyricsToLrc(raw)
+    if (lrc == null) return { path: p, content: null, error: '这个 JSON 里没有可用的歌词行（需要 lines[].text 与 words[]）' }
+    return { path: p, content: lrc }
+  }
+  return { path: p, content: raw }
 })
 
 // 读取歌词文件文本（供手动导入 / 自动查找同名 lrc 共用）
 ipcMain.handle('read-lrc', (_e, p) => readText(p))
 
-// 查找与媒体同名的相邻歌词（同 basename、.lrc/.txt），全平台可用
+// 查找与媒体同名的相邻歌词（同 basename、.lrc/.txt），全平台可用；
+// 另外支持强制对齐输出的同名 .json（转成逐字 LRC）
 function findSidecarLrc(filePath) {
   const dir = path.dirname(filePath)
   const base = path.basename(filePath, path.extname(filePath))
   for (const ext of ['.lrc', '.txt']) {
     const cand = path.join(dir, base + ext)
     if (fs.existsSync(cand)) { try { return decodeText(fs.readFileSync(cand)) } catch (e) { } }
+  }
+  const jsonCand = path.join(dir, base + '.json')
+  if (fs.existsSync(jsonCand)) {
+    try {
+      const lrc = jsonLyricsToLrc(decodeText(fs.readFileSync(jsonCand)))
+      if (lrc) return lrc
+    } catch (e) { }
   }
   return null
 }
@@ -1831,6 +1850,31 @@ function alignReadText(p) {
   try { return alignDecode(fs.readFileSync(p)) } catch (e) { return '' }
 }
 
+// 带编码识别的解码：返回 { text, enc }，enc 用于回写时保持与原文件一致
+function alignDecodeDetailed(buf) {
+  if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
+    return { text: new TextDecoder('utf-8').decode(buf.subarray(3)), enc: 'utf8bom' }
+  }
+  try {
+    return { text: new TextDecoder('utf-8', { fatal: true }).decode(buf), enc: 'utf8' }
+  } catch (e) {
+    try {
+      return { text: new TextDecoder('gb18030').decode(buf), enc: 'gb18030' }
+    } catch (e2) {
+      return { text: buf.toString('utf8'), enc: 'utf8' }
+    }
+  }
+}
+// 按指定编码写回：GBK 原文件必须仍是 GBK，否则用户在旧播放器/编辑器里会看到乱码
+function alignEncodeBuffer(text, enc) {
+  if (enc === 'utf8bom') return Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(text, 'utf8')])
+  if (enc === 'gb18030') {
+    const buf = iconv.encode(text, 'gb18030')
+    return buf && buf.length ? buf : Buffer.from(text, 'utf8')
+  }
+  return Buffer.from(text, 'utf8')
+}
+
 // 元信息标签（[ti:][ar:][offset:] 等），排除 [mm:ss] 时间行
 function alignIsMetadataTag(line) {
   const t = line.trim()
@@ -1912,19 +1956,258 @@ function alignParseLines(json) {
   return list
 }
 
-// 组装 LRC：增强=每字内联 [mm:ss.xx]；简单=[行时间]整行
+/* ---------- 逐字导出：空格还原 ---------- */
+// 空格标记：引擎输出的 words 只含可见字符，而 line.text 保留原始空格，
+// 所以空格位置直接从 text 还原，不需要再读原 LRC。
+// 没有这个标记，「七里香 - 周杰伦」会被压成「七里香-周杰伦」。
+const LRC_SPACE_TAG = '<sylphlrc:space>'
+
+// 把「逐字/逐词时间轴 + 原文」组装成内联 LRC：
+//   [t]字[t]<sylphlrc:space>[t]词 …
+// 引擎输出的 words 粒度不固定（中文常按字、英文可能整词），所以这里按「字符流」对齐：
+// 遍历每个 word，先把它的起始时间与它在原文中前面的空白对齐，再原样输出该 word。
+// 空格带自己的时间戳（沿用前一个词），保证时间轴无缺口、解析侧与字完全同构。
+function buildWordLrcLine(units, origText, style) {
+  const words = []
+  for (const u of units) {
+    const c = String(u && u.char == null ? '' : u.char)
+    if (!c) continue
+    words.push({ char: c, t: Number(u.start) || 0 })
+  }
+  if (!words.length) return { line: '', spaces: 0, exact: false }
+  const wrap = (t) => (style === 'angle' ? `<${alignFormatTime(t)}>` : `[${alignFormatTime(t)}]`)
+  const src = String(origText == null ? '' : origText)
+  if (!src) {
+    return { line: words.map(w => wrap(w.t) + w.char).join(''), spaces: 0, exact: false }
+  }
+  let out = ''
+  let ti = 0
+  let spaces = 0
+  let dirty = 0
+  let lastT = words[0].t
+  for (const w of words) {
+    // 词前的空白 → 空格标记
+    while (ti < src.length && /\s/.test(src[ti])) {
+      out += wrap(lastT) + LRC_SPACE_TAG
+      spaces++
+      ti++
+    }
+    // 消费原文中与该词对应的字符；遇到词内空格也补标记，字符不一致则以词为准跳过
+    let mi = 0
+    while (mi < w.char.length && ti < src.length) {
+      const sc = src[ti]
+      if (/\s/.test(sc)) {
+        out += wrap(lastT) + LRC_SPACE_TAG
+        spaces++
+        ti++
+        continue
+      }
+      if (sc === w.char[mi]) { ti++; mi++; continue }
+      dirty++
+      ti++
+    }
+    out += wrap(w.t) + w.char
+    lastT = w.t
+  }
+  // 原文尾部残留（标点差异等）会让 ti 提前停住，视为不完全匹配
+  const exact = dirty === 0 && ti >= src.length
+  return { line: out, spaces, exact }
+}
+
+// 组装 LRC：增强=每字内联 [mm:ss.xx]（空格写成 <sylphlrc:space>）；简单=[行时间]整行
 function alignBuildLrc(lines, enhanced) {
   let out = ''
+  let spaces = 0
+  let spaceWarn = false
   for (const line of lines) {
     if (enhanced && line.units.length) {
-      for (const u of line.units) out += `[${alignFormatTime(u.start)}]${u.char}`
+      const built = buildWordLrcLine(line.units, line.text)
+      out += built.line
+      spaces += built.spaces
+      // text 有内容却与 words 对不齐 → 空格可能丢失，记录以便界面提示
+      if (!built.exact && String(line.text || '').trim()) spaceWarn = true
     } else {
       out += `[${alignFormatTime(line.start)}]${line.text}`
     }
     out += '\n'
   }
+  return { text: out, spaces, spaceWarn }
+}
+
+// 把强制对齐引擎输出的 JSON（{lines:[{text,start,words:[{char,start}]}]}）
+// 转成本应用的逐字 LRC：[t]字[t]<sylphlrc:space>[t]字 …
+// 空格按 JSON 自带的 line.text 还原（引擎 words 只含可见字符，不带空格）。
+// 返回 null 表示不是可识别的对齐 JSON。
+function jsonLyricsToLrc(text) {
+  let doc
+  try { doc = JSON.parse(String(text || '')) } catch (e) { return null }
+  if (!doc || !Array.isArray(doc.lines) || !doc.lines.length) return null
+  const lines = alignParseLines(JSON.stringify(doc))
+  if (!lines.length) return null
+  return alignBuildLrc(lines, true).text
+}
+
+/* ---------- 恢复空格：给「已对齐但丢了空格」的 LRC 补 <sylphlrc:space> ---------- */
+// 解析一行逐字 LRC，兼容方括号 [t] 与尖括号 <t> 两种标签风格
+function parseAlignedLine(line) {
+  const segs = []
+  let style = null
+  let i = 0
+  const toTime = (inner) => {
+    const m = /^(\d{1,3})[:：](\d{1,2})(?:[.:](\d{1,3}))?$/.exec(String(inner || '').trim())
+    if (!m) return null
+    const frac = m[3] ? (+m[3]) / Math.pow(10, String(m[3]).length) : 0
+    return (+m[1]) * 60 + (+m[2]) + frac
+  }
+  while (i < line.length) {
+    const ch = line[i]
+    if (ch === '[' || ch === '<') {
+      const close = line.indexOf(ch === '[' ? ']' : '>', i + 1)
+      if (close > i) {
+        const inner = line.slice(i + 1, close)
+        if (ch === '<' && inner.trim().toLowerCase() === 'sylphlrc:space') {
+          segs.push({ kind: 'space' })
+          i = close + 1
+          continue
+        }
+        const t = toTime(inner)
+        if (t != null) {
+          if (!style) style = ch === '[' ? 'bracket' : 'angle'
+          segs.push({ kind: 'time', t, text: '' })
+          i = close + 1
+          continue
+        }
+      }
+    }
+    if (!segs.length) { i++; continue }
+    segs[segs.length - 1].text += ch
+    i++
+  }
+  const hasTime = segs.some(s => s.kind === 'time')
+  return hasTime ? { style: style || 'bracket', segs } : null
+}
+
+// 用原文的文本重建一行的空格位置，保留原行的标签风格与词粒度
+function restoreLineSpaces(line, origText) {
+  const parsed = parseAlignedLine(line)
+  if (!parsed) return { line, spaces: 0, changed: false }
+  const units = []
+  for (const s of parsed.segs) {
+    if (s.kind !== 'time') continue
+    const text = String(s.text || '')
+    if (!text || !text.trim()) continue
+    units.push({ char: text, start: s.t })
+  }
+  if (!units.length) return { line, spaces: 0, changed: false }
+  const built = buildWordLrcLine(units, origText, parsed.style)
+  return { line: built.line, spaces: built.spaces, changed: built.spaces > 0 }
+}
+
+// 取原 LRC 的纯文本行（顺序与对齐结果一致），用于逐行还原空格
+function origPlainLines(text) {
+  const out = []
+  for (const raw of String(text || '').split('\n')) {
+    const line = raw.replace(/\r$/, '')
+    if (!line.trim() || alignIsMetadataTag(line)) continue
+    const plain = line
+      .replace(ALIGN_TIME_TAG, '')
+      .replace(/<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>/g, '')
+      .replace(new RegExp(LRC_SPACE_TAG, 'gi'), ' ')
+      .trim()
+    if (plain) out.push(plain)
+  }
   return out
 }
+
+// 对一对文件执行恢复：读「对齐后 LRC」+「原 LRC」，回写对齐后 LRC。
+// 输出编码跟随原 LRC，保证与原歌词文件一致（GBK 原文件仍是 GBK）。
+function alignRestorePair(alignedPath, origPath) {
+  const origInfo = alignDecodeDetailed(fs.readFileSync(origPath))
+  const alignedInfo = alignDecodeDetailed(fs.readFileSync(alignedPath))
+  const origLines = origPlainLines(origInfo.text)
+  let idx = 0
+  let spaces = 0
+  const outLines = alignedInfo.text.split(/\r?\n/).map((line) => {
+    if (!line.trim() || alignIsMetadataTag(line)) return line
+    const orig = origLines[idx++]
+    if (!orig) return line
+    const r = restoreLineSpaces(line, orig)
+    spaces += r.spaces
+    return r.line
+  })
+  if (spaces > 0) {
+    fs.writeFileSync(alignedPath, alignEncodeBuffer(outLines.join('\n'), origInfo.enc))
+  }
+  return { spaces, enc: origInfo.enc }
+}
+
+// 转换工具：JSON 文本 -> 逐字 LRC 文本
+ipcMain.handle('align:json-to-lrc', (_e, text) => {
+  const lrc = jsonLyricsToLrc(text)
+  if (lrc == null) {
+    return { ok: false, message: '无法识别这段 JSON：需要 { lines: [{ text, start, words: [{ char, start }] }] }' }
+  }
+  return { ok: true, lrc }
+})
+
+// 转换工具：另存为 .lrc（新建文件统一 UTF-8）
+ipcMain.handle('align:save-lrc', async (_e, payload) => {
+  const content = String((payload && payload.content) || '')
+  if (!content) return { ok: false, message: '没有可保存的内容' }
+  const r = await dialog.showSaveDialog(alignWin || win, {
+    title: '保存转换后的 LRC',
+    defaultPath: String((payload && payload.defaultName) || 'lyrics.lrc'),
+    filters: [{ name: 'LRC 歌词', extensions: ['lrc'] }, { name: '文本文件', extensions: ['txt'] }]
+  })
+  if (r.canceled || !r.filePath) return { ok: false, canceled: true }
+  try {
+    fs.writeFileSync(r.filePath, Buffer.from(content, 'utf8'))
+    return { ok: true, path: r.filePath }
+  } catch (e) {
+    return { ok: false, message: String((e && e.message) || e) }
+  }
+})
+
+// 选择 LRC 文件（可多选），供恢复工具配对
+ipcMain.handle('align:pick-lrc', async () => {
+  const r = await dialog.showOpenDialog(alignWin || win, {
+    title: '选择 LRC 文件（可多选）',
+    properties: ['openFile', 'multiSelections'],
+    filters: [{ name: 'LRC 歌词', extensions: ['lrc'] }, { name: '所有文件', extensions: ['*'] }]
+  })
+  if (r.canceled) return []
+  return r.filePaths
+})
+
+// 批量恢复空格：按文件名配对（对齐后 LRC ↔ 同名原 LRC）
+ipcMain.handle('align:restore-spaces', async (_e, payload) => {
+  const aligned = Array.isArray(payload && payload.aligned) ? payload.aligned.filter(p => typeof p === 'string') : []
+  const orig = Array.isArray(payload && payload.orig) ? payload.orig.filter(p => typeof p === 'string') : []
+  if (!aligned.length || !orig.length) return { ok: false, message: '请先选择「对齐后的 LRC」与「原 LRC」' }
+  const byBase = new Map()
+  for (const p of orig) byBase.set(path.basename(p).toLowerCase(), p)
+  const results = []
+  for (const a of aligned) {
+    const o = byBase.get(path.basename(a).toLowerCase())
+    if (!o) {
+      results.push({ file: path.basename(a), ok: false, message: '找不到同名原 LRC' })
+      continue
+    }
+    try {
+      const r = alignRestorePair(a, o)
+      results.push({
+        file: path.basename(a),
+        ok: true,
+        spaces: r.spaces,
+        enc: r.enc,
+        message: r.spaces > 0 ? ('已恢复 ' + r.spaces + ' 个空格') : '没有可恢复的空格'
+      })
+    } catch (e) {
+      results.push({ file: path.basename(a), ok: false, message: String((e && e.message) || e) })
+    }
+  }
+  return { ok: true, results }
+})
 
 // 批量扫描音频 / 找同名歌词
 function alignScanAudio(dir, recursive) {
@@ -2049,7 +2332,12 @@ async function alignRunOne(it, engine, opts) {
       const lines = alignParseLines(json)
       if (!lines.length) { it.note = '引擎未返回可用的歌词行'; return }
       it.json = json
-      it.outLrc = header + alignBuildLrc(lines, opts.enhanced)
+      // 空格位置直接从 JSON 的 line.text 还原（引擎 words 只含可见字符）
+      const built = alignBuildLrc(lines, opts.enhanced)
+      it.outLrc = header + built.text
+      it.outSpaces = built.spaces
+      it.outSpaceWarn = built.spaceWarn
+      it.ok = true
       it.ok = true
     } else if (alignCancelled) {
       it.note = '已取消'
