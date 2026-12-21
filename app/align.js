@@ -1,6 +1,6 @@
 // 强制对齐窗口 — 界面逻辑移植自 DLC 里的 C# GUI，引擎仍用 DLC 的 align_engine.exe
 const $ = (s) => document.querySelector(s)
-const S = { audio: '', lrc: '', folder: '', running: false, batch: false, total: 0, okCount: 0 }
+const S = { audio: '', lrc: '', folder: '', files: [], running: false, batch: false, total: 0, okCount: 0 }
 
 /* —— 窗口按钮 —— */
 $('#wc-min').addEventListener('click', () => window.sylph.windowControl('minimize'))
@@ -21,10 +21,55 @@ function setPath(el, p, empty) {
 }
 
 /* —— 选择文件 / 文件夹 —— */
+// 三种输入方式互斥：选了多选文件就清掉单文件与文件夹，反之亦然，避免「看着是用 A，实际跑的是 B」
+function clearFiles() {
+  S.files = []
+  setPath($('#path-files'), '', '未选择文件')
+  $('#files-sum').textContent = ''
+  $('#files-sum-row').style.display = 'none'
+  $('#files-list').innerHTML = ''
+}
+function renderFiles(r) {
+  const miss = r.count - r.paired
+  setPath($('#path-files'), `${r.count} 个音频`, '未选择文件')
+  $('#files-sum').textContent = miss
+    ? `已选 ${r.count} 个，${r.paired} 个已配对，${miss} 个缺同名 .lrc（将被跳过）`
+    : `已选 ${r.count} 个，全部已配对同名 .lrc`
+  $('#files-sum-row').style.display = 'flex'
+  const list = $('#files-list')
+  list.innerHTML = ''
+  for (const it of r.items) {
+    const row = document.createElement('div')
+    row.className = 'fl-item'
+    const name = document.createElement('span')
+    name.className = 'fl-name'
+    name.textContent = it.name
+    name.title = it.audio
+    const tag = document.createElement('span')
+    tag.className = 'fl-tag ' + (it.lrc ? 'ok' : 'miss')
+    tag.textContent = it.lrc ? '已配对' : '缺歌词'
+    row.appendChild(name)
+    row.appendChild(tag)
+    list.appendChild(row)
+  }
+}
+$('#pick-files').addEventListener('click', async () => {
+  const r = await window.sylph.alignPick('files')
+  if (!r.ok) { if (r.message) setStatus(r.message); return }
+  S.audio = ''; S.lrc = ''; S.folder = ''
+  S.files = r.paths.slice()
+  setPath($('#path-audio'), '', '未选择音频')
+  setPath($('#path-lrc'), '', '未选择歌词')
+  setPath($('#path-folder'), '', '未选择文件夹')
+  renderFiles(r)
+  setStatus(`已选择 ${r.count} 个音频，其中 ${r.paired} 个有同名歌词`)
+})
+$('#files-clear').addEventListener('click', () => { clearFiles(); setStatus('已清空多选文件') })
 $('#pick-audio').addEventListener('click', async () => {
   const r = await window.sylph.alignPick('audio')
   if (!r.ok) return
   S.audio = r.path; S.folder = ''
+  clearFiles()
   setPath($('#path-audio'), S.audio, '未选择音频')
   setPath($('#path-folder'), '', '未选择文件夹')
   setStatus('已选择音频')
@@ -33,6 +78,7 @@ $('#pick-lrc').addEventListener('click', async () => {
   const r = await window.sylph.alignPick('lrc')
   if (!r.ok) return
   S.lrc = r.path; S.folder = ''
+  clearFiles()
   setPath($('#path-lrc'), S.lrc, '未选择歌词')
   setPath($('#path-folder'), '', '未选择文件夹')
   setStatus('已选择歌词')
@@ -41,6 +87,7 @@ $('#pick-folder').addEventListener('click', async () => {
   const r = await window.sylph.alignPick('folder', $('#opt-recursive').checked)
   if (!r.ok) return
   S.folder = r.dir; S.audio = ''; S.lrc = ''
+  clearFiles()
   setPath($('#path-audio'), '', '未选择音频')
   setPath($('#path-lrc'), '', '未选择歌词')
   setPath($('#path-folder'), S.folder, '未选择文件夹')
@@ -111,8 +158,8 @@ function renderResult(sum) {
 /* —— 开始 / 取消 / 保存 —— */
 $('#run').addEventListener('click', async () => {
   if (S.running) return
-  if (!S.folder && (!S.audio || !S.lrc)) {
-    setStatus(S.audio ? '必须选择原歌词文件（用于保留头部与逐字对齐）' : '请先选择音频，或选择一个文件夹')
+  if (!S.folder && !S.files.length && (!S.audio || !S.lrc)) {
+    setStatus(S.audio ? '必须选择原歌词文件（用于保留头部与逐字对齐）' : '请先选择音频、多个音频，或选择一个文件夹')
     return
   }
   $('#log').textContent = ''
@@ -124,6 +171,7 @@ async function alignRun() {
     audio: S.audio,
     lrc: S.lrc,
     folder: S.folder,
+    files: S.files,
     recursive: $('#opt-recursive').checked,
     parallel: $('#opt-parallel').checked,
     debug: $('#opt-debug').checked,

@@ -2259,6 +2259,34 @@ async function alignPick(kind, recursive) {
     const audios = alignScanAudio(dir, !!recursive)
     return { ok: true, dir, count: audios.length, paired: audios.filter(a => alignFindPairedLrc(a)).length }
   }
+  if (kind === 'files') {
+    // 中间档：一次多选音频，按同名 .lrc 自动配对（既不用一个个选，也不用被迫扫整个文件夹）
+    const r = await dialog.showOpenDialog(parent, {
+      title: '选择多个音频（按同名 .lrc 自动配对）',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '音频文件', extensions: ALIGN_AUDIO_EXT.map(e => e.replace(/^\./, '')) }]
+    })
+    if (r.canceled || !r.filePaths.length) return { ok: false, cancelled: true }
+    // 去重：同一个文件在对话框里多选两次也只算一次
+    const seen = new Set()
+    const audios = []
+    for (const p of r.filePaths) {
+      const key = p.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      if (!ALIGN_AUDIO_EXT.includes(path.extname(p).toLowerCase())) continue
+      audios.push(p)
+    }
+    if (!audios.length) return { ok: false, message: '选中的文件里没有可对齐的音频' }
+    const items = audios.map(a => ({ audio: a, name: path.basename(a), lrc: alignFindPairedLrc(a) }))
+    return {
+      ok: true,
+      paths: audios,
+      count: audios.length,
+      paired: items.filter(i => i.lrc).length,
+      items
+    }
+  }
   const filters = kind === 'audio'
     ? [{ name: '音频文件', extensions: ['mp3', 'flac', 'wav', 'm4a', 'aac', 'ogg', 'opus', 'wma', 'mp4'] }]
     : [{ name: 'LRC 歌词', extensions: ['lrc'] }]
@@ -2298,9 +2326,43 @@ async function alignRunOne(it, engine, opts) {
     PYTHONIOENCODING: 'utf-8',
     PYTHONUTF8: '1'
   })
-  // 按 UTF-8 流式解码（多字节字符可能被拆到两个 chunk）
-  const decOut = new TextDecoder('utf-8')
-  const decErr = new TextDecoder('utf-8')
+  // 引擎输出是混合编码：whisperx 的日志行是 UTF-8，而引擎自己打印的 JSON 行走 Windows
+  // 本地代码页（GBK）。固定按 UTF-8 流式解码会把中文整段变成 U+FFFD（界面/日志里的乱码）。
+  // 这里以「行」为单位判定编码：整行能严格按 UTF-8 解码就用 UTF-8，否则回退 GB18030。
+  // 按行判定同时解决了两件事：多字节字符被拆到两个 chunk、以及不同编码的行互相污染。
+  const makeLineDecoder = () => {
+    let pending = Buffer.alloc(0)
+    const decodeLine = (buf) => {
+      if (!buf.length) return ''
+      try { return new TextDecoder('utf-8', { fatal: true }).decode(buf) }
+      catch (e) { return new TextDecoder('gb18030').decode(buf) }
+    }
+    return {
+      push(chunk) {
+        pending = Buffer.concat([pending, chunk])
+        let text = ''
+        let start = 0
+        for (let i = 0; i < pending.length; i++) {
+          const b = pending[i]
+          if (b === 0x0A || b === 0x0D) {
+            text += decodeLine(pending.subarray(start, i)) + String.fromCharCode(b)
+            start = i + 1
+          }
+        }
+        pending = pending.subarray(start)
+        // 兜底：迟迟不换行的超长输出先吐出来，避免缓冲无限增长
+        if (pending.length > 512 * 1024) { text += decodeLine(pending); pending = Buffer.alloc(0) }
+        return text
+      },
+      flush() {
+        const text = decodeLine(pending)
+        pending = Buffer.alloc(0)
+        return text
+      }
+    }
+  }
+  const decOut = makeLineDecoder()
+  const decErr = makeLineDecoder()
   const noteChunk = (isErr, s) => {
     if (!s) return
     alignSend('align:log', '[' + tag + ']' + (isErr ? '[err] ' : ' ') + s)
@@ -2319,16 +2381,26 @@ async function alignRunOne(it, engine, opts) {
     try { child = spawn(engine.cmd, args, { windowsHide: true, env }) }
     catch (e) { it.note = e.message; return resolve(-1) }
     alignChildren.add(child)
-    const finish = (c) => { alignChildren.delete(child); resolve(c) }
-    child.stdout.on('data', (d) => { const s = decOut.decode(d, { stream: true }); if (s) { stdout += s; noteChunk(false, s) } })
-    child.stderr.on('data', (d) => noteChunk(true, decErr.decode(d, { stream: true })))
+    const finish = (c) => {
+      // 收尾时把行缓冲里没有换行符的最后一段也吐出来，否则最后一行日志会丢
+      const tailOut = decOut.flush()
+      if (tailOut) { stdout += tailOut; noteChunk(false, tailOut) }
+      const tailErr = decErr.flush()
+      if (tailErr) noteChunk(true, tailErr)
+      alignChildren.delete(child)
+      resolve(c)
+    }
+    child.stdout.on('data', (d) => { const s = decOut.push(d); if (s) { stdout += s; noteChunk(false, s) } })
+    child.stderr.on('data', (d) => noteChunk(true, decErr.push(d)))
     child.on('error', (e) => { it.note = e.message; finish(-1) })
     child.on('close', (c) => finish(c))
   })
 
   try {
     if (code === 0 && fs.existsSync(outJson)) {
-      const json = fs.readFileSync(outJson, 'utf8')
+      // 引擎写盘一般是 UTF-8，但按统一规则解码（BOM / 严格 UTF-8 / 回退 GB18030），
+      // 避免某个版本引擎改写本地代码页时歌词整段乱码
+      const json = alignReadText(outJson)
       const lines = alignParseLines(json)
       if (!lines.length) { it.note = '引擎未返回可用的歌词行'; return }
       it.json = json
@@ -2367,7 +2439,28 @@ function alignBuildList(opts) {
     if (!list.length) return { error: `扫描到 ${audios.length} 个音频，但没有找到同名 .lrc，无法对齐` }
     return { list, noLrc, batch: true }
   }
-  if (!opts.audio) return { error: '请先选择音频，或选择一个文件夹' }
+  // 多选文件：用户已手工挑好一批音频，只按同名 .lrc 配对，不再扫描目录
+  if (Array.isArray(opts.files) && opts.files.length) {
+    const seen = new Set()
+    const audios = []
+    for (const f of opts.files) {
+      if (typeof f !== 'string' || !f) continue
+      const key = f.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      if (!ALIGN_AUDIO_EXT.includes(path.extname(f).toLowerCase())) continue
+      audios.push(f)
+    }
+    if (!audios.length) return { error: '选中的文件里没有可对齐的音频' }
+    for (const a of audios) {
+      const lrc = alignFindPairedLrc(a)
+      if (!lrc) { noLrc.push(a); continue }
+      list.push({ audio: a, lrc, ok: false, skipped: false, note: '', outLrc: '', json: '' })
+    }
+    if (!list.length) return { error: `选中 ${audios.length} 个音频，但没有找到同名 .lrc，无法对齐` }
+    return { list, noLrc, batch: true }
+  }
+  if (!opts.audio) return { error: '请先选择音频、多个音频，或选择一个文件夹' }
   if (!opts.lrc) return { error: '必须选择原歌词文件（用于保留头部与逐字对齐）' }
   return { list: [{ audio: opts.audio, lrc: opts.lrc, ok: false, skipped: false, note: '', outLrc: '', json: '' }], noLrc, batch: false }
 }

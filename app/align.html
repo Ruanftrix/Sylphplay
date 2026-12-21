@@ -51,6 +51,24 @@
     .chk { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-dim); cursor: pointer; }
     .chk input { accent-color: var(--accent); }
 
+    /* 多选文件：摘要 + 可滚动清单，缺歌词的条目明确标出，避免跑完才发现没配上 */
+    .files-sum { flex: 1 1 auto; min-width: 0; font-size: 12px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .filelist {
+      max-height: 132px; overflow: auto; margin-top: 8px;
+      border: 1px solid var(--border); border-radius: 6px; background: var(--surface);
+    }
+    .filelist:empty { display: none; }
+    .fl-item {
+      display: flex; align-items: center; gap: 8px;
+      padding: 4px 8px; font-size: 12px; color: var(--text-dim);
+      border-bottom: 1px solid var(--border);
+    }
+    .fl-item:last-child { border-bottom: none; }
+    .fl-name { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .fl-tag { flex: 0 0 auto; font-size: 11px; }
+    .fl-tag.ok { color: var(--accent-2); }
+    .fl-tag.miss { color: #e06a55; }
+
     #actions { display: flex; gap: 8px; flex-wrap: wrap; }
     .btn[disabled] { opacity: .45; cursor: not-allowed; }
 
@@ -121,6 +139,19 @@
           <span class="path" id="path-lrc">未选择歌词</span>
           <button class="btn sm" id="pick-lrc">选择歌词</button>
         </div>
+      </div>
+
+      <div class="card">
+        <h3>批量（多选文件）</h3>
+        <div class="row">
+          <span class="path" id="path-files">未选择文件</span>
+          <button class="btn sm" id="pick-files">选择多个音频</button>
+        </div>
+        <div class="row" id="files-sum-row" style="display: none;">
+          <span class="files-sum" id="files-sum"></span>
+          <button class="btn sm" id="files-clear">清空</button>
+        </div>
+        <div class="filelist" id="files-list"></div>
       </div>
 
       <div class="card">
