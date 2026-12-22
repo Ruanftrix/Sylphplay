@@ -405,40 +405,81 @@ function stopLyricsTopmostKeeper() {
   if (lyricsTopmostTimer) { clearInterval(lyricsTopmostTimer); lyricsTopmostTimer = null }
 }
 // 常驻 PowerShell 探测前台窗口：Node 侧无法直接读 Win32 的前台窗口，
-// 用一条常驻脚本按 900ms 输出一行业务 JSON（进程名 / PID / 路径 / 标题）。
+// 用一条常驻脚本按 1s 输出一行「进程名 \t PID \t 路径 \t 标题」。
 // 之所以做成常驻而不是按需查询：按需查询要启动一次 PowerShell（200~500ms），
 // 那段空窗期会让「按热键打开救命面板」感觉没反应，用户于是再按一次 —— 反而把面板关掉。
+// 之所以把整轮查询写进 C#：Get-Process / MainWindowTitle / ConvertTo-Json 都是
+// PowerShell 层的重活，单轮几十毫秒；对齐这类 CPU 密集任务同时跑的时候，
+// 这点开销会明显抢走歌词窗口的响应。改成纯 P/Invoke + 制表符输出后，单轮不到 1ms。
 const FOREGROUND_PROBE_PS = `
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -Namespace SylphFg -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr hWnd, System.Text.StringBuilder text, int count);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint flags, System.Text.StringBuilder exeName, ref uint size);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr handle);
+public static string Snapshot() {
+  IntPtr h = GetForegroundWindow();
+  if (h == IntPtr.Zero) return "";
+  uint pid = 0;
+  GetWindowThreadProcessId(h, out pid);
+  if (pid == 0) return "";
+  System.Text.StringBuilder title = new System.Text.StringBuilder(512);
+  GetWindowTextW(h, title, title.Capacity);
+  string path = "";
+  IntPtr hp = OpenProcess(0x1000, false, pid);
+  if (hp != IntPtr.Zero) {
+    System.Text.StringBuilder sb = new System.Text.StringBuilder(1024);
+    uint size = (uint)sb.Capacity;
+    if (QueryFullProcessImageNameW(hp, 0, sb, ref size)) path = sb.ToString();
+    CloseHandle(hp);
+  }
+  string name = "";
+  if (path.Length > 0) {
+    int i = path.LastIndexOf('\\\\');
+    name = i >= 0 ? path.Substring(i + 1) : path;
+    if (name.EndsWith(".exe", System.StringComparison.OrdinalIgnoreCase)) name = name.Substring(0, name.Length - 4);
+  }
+  string t = title.ToString().Replace("\\t", " ").Replace("\\r", " ").Replace("\\n", " ");
+  return name + "\\t" + pid + "\\t" + path + "\\t" + t;
+}
 '@
 while ($true) {
-  $h = [SylphFg.Win]::GetForegroundWindow()
-  [uint32]$procId = 0
-  if ($h -ne [IntPtr]::Zero) { [void][SylphFg.Win]::GetWindowThreadProcessId($h, [ref]$procId) }
-  if ($procId -eq 0) {
-    [Console]::Out.WriteLine('{}')
-  } else {
-    $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
-    if (-not $p) {
-      [Console]::Out.WriteLine('{}')
-    } else {
-      $path = ''
-      try { $path = $p.Path } catch { $path = '' }
-      $obj = @{ name = $p.ProcessName; pid = $p.Id; path = $path; title = $p.MainWindowTitle }
-      [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress))
-    }
-  }
+  [Console]::Out.WriteLine([SylphFg.Win]::Snapshot())
   [Console]::Out.Flush()
-  Start-Sleep -Milliseconds 600
+  Start-Sleep -Milliseconds 1000
 }
 `
-// 处理一行探针输出：解析 JSON（兼容旧格式的纯进程名）并更新快照与穿透态
-function applyForegroundLine(line) {
-  const text = String(line || '').trim()
+// 处理一行探针输出：新格式是制表符分隔（零解析成本），旧格式 JSON 仍兼容
+function applyForegroundLine(rawLine) {
+  const raw = String(rawLine || '').replace(/\r$/, '')
+  if (!raw) return
+  if (raw.includes('\t')) {
+    const parts = raw.split('\t')
+    const name = (parts[0] || '').trim()
+    if (!name) {
+      // 前台是桌面 / 无窗口 / 无权限读取：清空快照，按「无独占程序」处理
+      lyricsForegroundSnapshot = null
+      applyForegroundApp('')
+      return
+    }
+    lyricsForegroundSnapshot = {
+      name,
+      pid: Number(parts[1]) || 0,
+      path: String(parts[2] || ''),
+      title: String(parts.slice(3).join(' ') || '')
+    }
+    if (!lyricsProbeReady) {
+      lyricsProbeReady = true
+      lyricsLog('foreground probe ready, current =', name, lyricsForegroundSnapshot.pid)
+    }
+    applyForegroundApp(name)
+    return
+  }
+  const text = raw.trim()
   let obj = null
   if (text && text !== '{}') {
     try { obj = JSON.parse(text) } catch (e) { obj = null }
@@ -2315,6 +2356,16 @@ async function alignRunOne(it, engine, opts) {
   args.push('--match-strength', strength.toString())
 
   let stdout = '', lastPush = 0
+  // 对齐日志的合并缓冲：tqdm 按 \r 高频刷新，逐行发 IPC 会把主进程事件循环占满
+  let logBuf = ''
+  let logTimer = null
+  const flushLog = () => {
+    logTimer = null
+    if (!logBuf) return
+    const payload = logBuf
+    logBuf = ''
+    alignSend('align:log', payload)
+  }
   const env = Object.assign({}, process.env, {
     // 模型走国内镜像；本机常缺 CA，关掉 SSL 校验与证书包
     HF_ENDPOINT: 'https://hf-mirror.com',
@@ -2365,7 +2416,11 @@ async function alignRunOne(it, engine, opts) {
   const decErr = makeLineDecoder()
   const noteChunk = (isErr, s) => {
     if (!s) return
-    alignSend('align:log', '[' + tag + ']' + (isErr ? '[err] ' : ' ') + s)
+    // 引擎（tqdm）会按 \r 高频刷进度，逐行发 IPC 会把主进程事件循环塞满，
+    // 连歌词窗口的拖动/点击都会被排到后面。这里按 120ms 合并成一批再推。
+    logBuf += '[' + tag + ']' + (isErr ? '[err] ' : ' ') + s
+    if (!logTimer) logTimer = setTimeout(flushLog, 120)
+    if (logBuf.length > 65536) flushLog()
     const parts = s.split(/[\r\n]+/).filter(Boolean)
     if (!parts.length) return
     const now = Date.now()
@@ -2421,6 +2476,9 @@ async function alignRunOne(it, engine, opts) {
       if (stdout.trim()) alignSend('align:log', '[' + tag + '][stdout] ' + stdout.trim())
     }
   } finally {
+    // 把合并缓冲里剩下的日志推完，并清掉定时器，避免窗口关了还在发 IPC
+    if (logTimer) { clearTimeout(logTimer); logTimer = null }
+    flushLog()
     try { if (fs.existsSync(outJson)) fs.rmSync(outJson, { force: true }) } catch (e) {}
   }
 }

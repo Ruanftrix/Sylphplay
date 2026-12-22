@@ -460,11 +460,28 @@
       try { wrap.setPointerCapture(e.pointerId) } catch (_) {}
       e.preventDefault()
     })
+    // 每帧最多发一次窗口移动：pointermove 可达 100+ Hz，逐条走 IPC 在主进程忙时（比如正在跑对齐）
+    // 会不断堆积，表现就是「拖不动」。用 rAF 合并后一帧只 setPosition 一次，跟手且不积压。
+    let moveRaf = 0
+    let movePending = null
+    const flushMove = () => {
+      moveRaf = 0
+      if (!movePending) return
+      const x = movePending[0]
+      const y = movePending[1]
+      movePending = null
+      bridge.lyricsMove(x, y)
+    }
     wrap.addEventListener('pointermove', (e) => {
       if (!drag || drag.wx == null) return
-      bridge.lyricsMove(drag.wx + (e.screenX - drag.sx), drag.wy + (e.screenY - drag.sy))
+      movePending = [drag.wx + (e.screenX - drag.sx), drag.wy + (e.screenY - drag.sy)]
+      if (!moveRaf) moveRaf = requestAnimationFrame(flushMove)
     })
-    const endDrag = () => { drag = null }
+    const endDrag = () => {
+      drag = null
+      if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0 }
+      movePending = null
+    }
     wrap.addEventListener('pointerup', endDrag)
     wrap.addEventListener('pointercancel', endDrag)
 
