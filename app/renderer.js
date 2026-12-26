@@ -417,7 +417,10 @@ const Lyrics = {
       }
       return segs
     }
-    for (const line of String(raw).split(/\r?\n/)) {
+    // 不间断空格（U+00A0）在韩文/日文歌词里常被用来排版，统一成普通空格，
+    // 否则逐字高亮与空格标记会把它当成一个可见字符去切分
+    const src = String(raw).replace(/\u00a0/g, ' ')
+    for (const line of src.split(/\r?\n/)) {
       if (!line.trim()) continue
       if (!/[\[<]/.test(line)) continue
       const segs = scan(line)

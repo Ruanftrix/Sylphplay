@@ -139,11 +139,10 @@ function ensureLyricsWin() {
     frame: false, transparent: true, resizable: false,
     alwaysOnTop: true, skipTaskbar: true, hasShadow: false,
     fullscreenable: false,
-    // 不可聚焦：这是「不打断 QEMU / 虚拟机 / 远程桌面鼠标捕获」的关键。
-    // 前台程序只在「前台窗口失焦」时才释放 SetCapture 与相对鼠标 grab，
-    // 而不可聚焦窗口永远不会成为前台窗口 —— 鼠标扫过歌词栏也不会抢走焦点，
-    // 因此系统指针不会被“放出来”。按钮点击同样有效：鼠标事件照常派发，
-    // 只是窗口不接收键盘焦点（键盘热键因此改由主进程 globalShortcut 承担）。
+    // 初始不可聚焦：应用启动预热时不会抢走任何前台程序的焦点。
+    // 实际交互态由 applyLyricsIgnoreMouse 按前台进程动态管理：
+    // 普通桌面场景设为可聚焦（但不主动 focus，showInactive 不抢焦点），
+    // 命中 QEMU / 虚拟机 / 远程桌面等独占输入程序时切回不可聚焦 + 鼠标穿透。
     focusable: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -170,6 +169,7 @@ function ensureLyricsWin() {
   }
   lyricsWin.on('closed', () => {
     lyricsWin = null
+    lyricsIgnoreMouse = null
     stopLyricsInputGuards()
   })
   // 窗口显隐驱动「输入护栏」的启停：隐藏时不必每 100ms 采样光标，也无需占用热键
@@ -343,22 +343,34 @@ function sendToLyrics(channel, payload) {
     lyricsWin.webContents.send(channel, payload)
   }
 }
-// 穿透开关的唯一入口：带缓存，避免重复调用系统 API
-function applyLyricsIgnoreMouse(ignore) {
+// 穿透开关的唯一入口：缓存用于抑制前台探针的重复调用，
+// 但 show / hide / 救命面板收起 / 窗口重建后必须 force=true 强制重设。
+// 原因：切歌必然走 hide → showInactive，Windows 上 Chromium 重新显示透明置顶窗时
+// 会重建/重置渲染层 HWND 的鼠标命中态；若缓存命中而跳过 setIgnoreMouseEvents(false)，
+// 窗口会停留在「mousemove 转发有效、按下与拖动穿透到下层」的状态 ——
+// 表现正是悬停能弹出按钮，却拖不动、按钮也点不动。
+// 同步管理 focusable：普通桌面场景允许接收点击（移除 WS_EX_NOACTIVATE），
+// 命中独占输入程序时恢复不可聚焦 + 穿透，继续保护 QEMU / 远程桌面的鼠标 grab。
+function applyLyricsIgnoreMouse(ignore, force) {
   if (!lyricsWin || lyricsWin.isDestroyed()) return
   const want = !!ignore
-  if (want === lyricsIgnoreMouse) return
+  if (!force && want === lyricsIgnoreMouse) return
   lyricsIgnoreMouse = want
-  if (want) lyricsWin.setIgnoreMouseEvents(true, { forward: true })
-  else lyricsWin.setIgnoreMouseEvents(false)
-  lyricsLog('ignore-mouse =>', want)
+  try {
+    lyricsWin.setFocusable(!want)
+    if (want) lyricsWin.setIgnoreMouseEvents(true, { forward: true })
+    else lyricsWin.setIgnoreMouseEvents(false)
+  } catch (e) {
+    lyricsLog('applyLyricsIgnoreMouse failed:', e && e.message)
+  }
+  lyricsLog('ignore-mouse =>', want, force ? '(forced)' : '')
 }
 // 何时穿透：救命面板展开时绝不穿透（要能点按钮）；命中独占输入程序时整窗穿透。
 // 其余情况一律保持普通窗口 —— hover / 光标 / 拖拽由 Chromium 原生负责，无需主进程介入。
-function syncLyricsMouseMode() {
+function syncLyricsMouseMode(force) {
   if (!lyricsWin || lyricsWin.isDestroyed()) return
   const ignore = lyricsRescueOpen ? false : !!lyricsCaptureApp
-  applyLyricsIgnoreMouse(ignore)
+  applyLyricsIgnoreMouse(ignore, force)
 }
 // 悬停态兜底清除：窗口不可聚焦时，Chromium 偶尔收不到 pointerleave，
 // 控制条与边框会卡在「悬停中」不消失。这里每 400ms 只做一件事 ——
@@ -642,23 +654,32 @@ function toggleLyricsRescue(force) {
   } else {
     lyricsRescueOpen = false
     sendToLyrics('lyrics:rescue', false)
-    // 恢复纯展示：重新不可聚焦（不再抢任何前台程序的焦点）
+    // 恢复纯展示：窗口尺寸还原后强制重设穿透与可聚焦态，避免缓存与实际 HWND 脱节
     lyricsWin.setFocusable(false)
     restoreLyricsWindowSize()
-    syncLyricsMouseMode()
+    syncLyricsMouseMode(true)
   }
 }
+let lyricsShowSyncTimer = null
 function startLyricsInputGuards() {
   startLyricsTopmostKeeper()
   startLyricsHoverGuard()
   // 探针由应用启动时预热并常驻，这里只做幂等兜底（已启动会直接返回）
   startLyricsForegroundProbe()
   registerLyricsHotkey()
-  // 普通窗口模式：不穿透，hover / 光标 / 拖拽交给 Chromium 原生处理
-  applyLyricsIgnoreMouse(false)
+  // 每次 show 都强制重设穿透与可聚焦态，不能依赖缓存：
+  // 切歌的 hide → showInactive 循环会让 Windows 上重建的渲染层 HWND 丢失点击能力。
+  syncLyricsMouseMode(true)
+  // Chromium 在 show 之后可能异步重建 RenderWidgetHostHWND，补一次强制同步兜底
+  if (lyricsShowSyncTimer) clearTimeout(lyricsShowSyncTimer)
+  lyricsShowSyncTimer = setTimeout(() => {
+    lyricsShowSyncTimer = null
+    if (lyricsWin && !lyricsWin.isDestroyed() && lyricsWin.isVisible()) syncLyricsMouseMode(true)
+  }, 150)
   lyricsLog('guards started (interactive mode)')
 }
 function stopLyricsInputGuards() {
+  if (lyricsShowSyncTimer) { clearTimeout(lyricsShowSyncTimer); lyricsShowSyncTimer = null }
   stopLyricsTopmostKeeper()
   stopLyricsHoverGuard()
   unregisterLyricsHotkey()
@@ -1144,16 +1165,24 @@ ipcMain.handle('open-folder', async () => {
 })
 
 // ---------- 歌词（LRC 等文本）----------
-// 智能解码：优先 UTF-8，失败（GBK/GB2312 等中文歌词常见）回退 gb18030
+// 智能解码：BOM（UTF-8 / UTF-16LE / UTF-16BE）→ 严格 UTF-8 → gb18030
+// 韩文、日文假名在 GB18030 里是四字节，解码器本身能覆盖；缺的是 UTF-16 这一支
 function decodeText(buf) {
-  let text = null
   try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(buf)
+    if (buf.length >= 2 && buf[0] === 0xFF && buf[1] === 0xFE) {
+      return new TextDecoder('utf-16le').decode(buf.subarray(2))
+    }
+    if (buf.length >= 2 && buf[0] === 0xFE && buf[1] === 0xFF) {
+      return new TextDecoder('utf-16be').decode(buf.subarray(2))
+    }
+    if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
+      return new TextDecoder('utf-8').decode(buf.subarray(3))
+    }
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf)
   } catch (e) {
-    try { text = new TextDecoder('gb18030').decode(buf) }
-    catch (e2) { text = buf.toString('utf8') }
+    try { return new TextDecoder('gb18030').decode(buf) }
+    catch (e2) { return buf.toString('utf8') }
   }
-  return text
 }
 function readText(p) {
   if (!p || typeof p !== 'string') return null
@@ -1877,8 +1906,14 @@ function alignEngine() {
   return null
 }
 
-// 编码识别：BOM / 严格 UTF-8 → UTF-8；否则 GB18030（兼容 GBK 中文歌词）
+// 编码识别：BOM（UTF-8 / UTF-16）→ 严格 UTF-8 → GB18030（兼容 GBK 与韩日字符）
 function alignDecode(buf) {
+  if (buf.length >= 2 && buf[0] === 0xFF && buf[1] === 0xFE) {
+    try { return new TextDecoder('utf-16le').decode(buf.subarray(2)) } catch (e) {}
+  }
+  if (buf.length >= 2 && buf[0] === 0xFE && buf[1] === 0xFF) {
+    try { return new TextDecoder('utf-16be').decode(buf.subarray(2)) } catch (e) {}
+  }
   if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
     return new TextDecoder('utf-8').decode(buf.subarray(3))
   }
@@ -2452,12 +2487,18 @@ async function alignRunOne(it, engine, opts) {
   })
 
   try {
-    if (code === 0 && fs.existsSync(outJson)) {
-      // 引擎写盘一般是 UTF-8，但按统一规则解码（BOM / 严格 UTF-8 / 回退 GB18030），
-      // 避免某个版本引擎改写本地代码页时歌词整段乱码
-      const json = alignReadText(outJson)
-      const lines = alignParseLines(json)
-      if (!lines.length) { it.note = '引擎未返回可用的歌词行'; return }
+    // 引擎返回码不可靠：它先把结果写进 --out，再 print 到 stdout；如果 stdout 的编码
+    // 装不下歌词里的字符（韩文、日文假名等），print 抛异常会让返回码变成非 0，
+    // 而 --out 其实已经写完整。这里以文件为准，返回码只当作附加信息记录。
+    let json = ''
+    try {
+      if (fs.existsSync(outJson) && fs.statSync(outJson).size > 2) json = alignReadText(outJson)
+    } catch (e) { json = '' }
+    let lines = []
+    if (json) {
+      try { lines = alignParseLines(json) } catch (e) { lines = [] }
+    }
+    if (lines.length) {
       it.json = json
       // 空格位置直接从 JSON 的 line.text 还原（引擎 words 只含可见字符）
       const built = alignBuildLrc(lines, opts.enhanced)
@@ -2465,7 +2506,7 @@ async function alignRunOne(it, engine, opts) {
       it.outSpaces = built.spaces
       it.outSpaceWarn = built.spaceWarn
       it.ok = true
-      it.ok = true
+      if (code !== 0) it.note = '结果已从输出文件恢复（引擎返回码 ' + code + '）'
     } else if (alignCancelled) {
       it.note = '已取消'
     } else {
